@@ -1041,6 +1041,19 @@ impl Plugin for StatesPlugin {
             )
                 .in_set(play_match::BodyPlacement),
         )
+        // The world-space particles held in front of a body (`body_hold.rs`),
+        // the Paladin talent one-shots and Repentance's head swirl
+        // (`paladin_oneshots.rs`, `repentance.rs`), each drawn on its unit's
+        // rendered body and held in front of it.
+        .add_systems(
+            PostUpdate,
+            (
+                play_match::hold_body_particles,
+                play_match::place_paladin_oneshots,
+                play_match::place_repentance_swirls,
+            )
+                .in_set(play_match::BodyPlacement),
+        )
         // The one sheep rule for DoT states (`dot_state.rs`): hidden on a
         // polymorphed victim, after every system that spawns one.
         .add_systems(
@@ -1277,18 +1290,32 @@ impl Plugin for StatesPlugin {
                 .after(CombatSystemPhase::CombatResolution)
                 .run_if(in_combat_scene),
         )
+        // Every world-space particle held in front of a body
+        // (`body_hold.rs`, `BodyHeldParticle`) is put back where it truly is
+        // before the particles age and before any emitter of them runs; the
+        // hold itself, `hold_body_particles`, is a `BodyPlacement` system
+        // (below).
+        .add_systems(
+            Update,
+            play_match::unhold_body_particles
+                .before(play_match::animate_client_particles)
+                .before(play_match::spawn_demonology_landings)
+                .before(play_match::update_paladin_oneshots)
+                .after(CombatSystemPhase::CombatResolution)
+                .run_if(in_combat_scene),
+        )
         // Soul Link's rune column and Demonic Sacrifice's triad
-        // (`demonology_landings.rs`): unhold the sparks and motes -> spawn
-        // (off the gates opening, and consuming Touch of Shadow's landing
-        // markers) -> column -> triad, before the client particles age (the
-        // sparks and motes are world-space `ClientParticle`s, turned by
+        // (`demonology_landings.rs`): spawn (off the gates opening, and
+        // consuming Touch of Shadow's landing markers) -> column -> triad,
+        // before the client particles age (the sparks and motes are
+        // world-space held `ClientParticle`s, turned by
         // `billboard_hunter_shots`). Everything is stood on the rendered
-        // body and held in front of it by `place_demonology_landings`, a
-        // `BodyPlacement` system (below), once the particles have aged.
+        // body and held in front of it by `place_demonology_landings` and
+        // `hold_body_particles`, `BodyPlacement` systems (below), once the
+        // particles have aged.
         .add_systems(
             Update,
             (
-                play_match::unhold_demonology_particles,
                 play_match::spawn_demonology_landings,
                 play_match::animate_soul_link_columns,
                 play_match::animate_sacrifice_triads,
@@ -1315,7 +1342,10 @@ impl Plugin for StatesPlugin {
         // The Paladin talent one-shots (`paladin_oneshots.rs`, AS-374): spawn
         // (consumes the sim's Paladin landing markers, flashes the cast's
         // hands) -> emit and pose, before the client particles age; they are
-        // turned by `billboard_hunter_shots`.
+        // turned by `billboard_hunter_shots`. The rigs are stood on the
+        // rendered body and held by `place_paladin_oneshots`, a
+        // `BodyPlacement` system (below), and their particles by
+        // `hold_body_particles`.
         .add_systems(
             Update,
             (
@@ -1328,8 +1358,10 @@ impl Plugin for StatesPlugin {
         )
         // Repentance's head swirl (`repentance.rs`, AS-378): raised, posed
         // and retired off the incapacitate it shows, its sparkles emitted
-        // before the client particles age them. (Its landing's gold impact
-        // and hands are a Paladin one-shot above.)
+        // before the client particles age them; stood on the rendered head
+        // and held by `place_repentance_swirls`, a `BodyPlacement` system
+        // (below). (Its landing's gold impact and hands are a Paladin
+        // one-shot above.)
         .add_systems(
             Update,
             play_match::update_repentance_swirls
