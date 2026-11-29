@@ -1820,10 +1820,16 @@ scripts/gate.py show [--step test:registration_audit]   # the record, or one ste
   already green under the same toolchain, `Cargo.lock` and build environment.
   `--force` re-runs.
 - **The build environment is part of the key**: `RUSTFLAGS`, `RUSTDOCFLAGS`,
-  the `RUSTC*` overrides, `CARGO_BUILD_*`, `CARGO_PROFILE_*`, `CARGO_TARGET_*`
-  and `CARGO_UNSTABLE_*` (target-dir paths excepted), and the content of
-  every `.cargo/config[.toml]` in the checkout, its parents and
-  `$CARGO_HOME`. `verify` refuses a mismatch and names what differs.
+  the `RUSTC*` overrides and `RUSTC_BOOTSTRAP`, `CARGO_BUILD_*`,
+  `CARGO_PROFILE_*`, `CARGO_TARGET_*` and `CARGO_UNSTABLE_*` (target-dir paths
+  excepted), and every cargo config COPY cargo reads (one per `.cargo/`,
+  `config` before `config.toml`; the checkout's, each parent's, then
+  `$CARGO_HOME`'s), in order. Copies count, not distinct contents: cargo
+  concatenates arrays across them. A worktree under the main checkout reads
+  its own tracked `.cargo/config.toml` and main's, as the gate worktree under
+  `.gate-records/` does; the main checkout reads one, so its records are its
+  own. `verify` refuses a mismatch and names what differs; `--tree` and
+  `--merged-with` also accept the gate worktree's environment.
 - **Byte-identity** builds the base (`--base`; by default the `--merged-with`
   ref itself, else the merge-base of HEAD and `origin/main`) in a cached
   worktree under the store, never in yours, and

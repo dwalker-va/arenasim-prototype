@@ -87,6 +87,12 @@ import time
 from datetime import datetime, timezone
 
 SCHEMA = 1
+
+# The clock and the sleep every budget and lock wait reads. Module-level so a
+# fixture can drive them with a fake clock instead of real seconds.
+_clock = time.monotonic
+_sleep = time.sleep
+LOCK_POLL_SECS = 1.0
 SCRIPT_REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 EXIT_GREEN = 0
@@ -576,49 +582,65 @@ def lock_hash(repo_path):
 # sets its own, and the output does not depend on where it is written.
 BUILD_ENV_VARS = (
     "RUSTFLAGS", "RUSTDOCFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_ENCODED_RUSTDOCFLAGS",
-    "RUSTC", "RUSTDOC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
+    "RUSTC", "RUSTDOC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTC_BOOTSTRAP",
 )
 BUILD_ENV_PREFIXES = ("CARGO_BUILD_", "CARGO_PROFILE_", "CARGO_TARGET_", "CARGO_UNSTABLE_")
 NOT_BUILD_ENV = ("CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR")
 
 
-def build_env(repo_path, env=None):
+def build_env(location, env=None, own=None):
     """(fingerprint, detail) of the environment a build sees besides the tree.
 
     The detail is the build-affecting variables and every cargo config file
-    cargo would read for this checkout: `.cargo/config[.toml]` in it and in
-    each parent, then `$CARGO_HOME`'s. Files count by CONTENT, nearest first,
-    and a content already counted is not counted again: a worktree under the
-    main checkout reads its own tracked `.cargo/config.toml` and main's copy
-    of it, the main checkout reads one, and the settings are the same. So a
-    record made in one verifies from the other.
+    cargo reads for a checkout at `location`: one per `.cargo/` directory --
+    `config` when both exist, as cargo does, else `config.toml` -- in the
+    checkout, then each parent, then `$CARGO_HOME`. EVERY copy counts, nearest
+    first, because cargo concatenates arrays across them: two copies of a
+    config are not the environment one copy is.
+
+    `own` stands in for the checkout's own `.cargo/` (a list of {path,
+    sha256}), read from the TREE when there is no checkout of it to read.
+    Where a checkout sits therefore matters: a worktree under the main
+    checkout also reads main's copy, and so does the gate worktree, which
+    lives under the main checkout's `.gate-records/` for that reason; the
+    main checkout itself reads one.
     """
     env = os.environ if env is None else env
     vars_ = {k: v for k, v in sorted(env.items())
              if (k in BUILD_ENV_VARS or k.startswith(BUILD_ENV_PREFIXES)) and k not in NOT_BUILD_ENV}
-    found, seen = [], set()
-    d = os.path.abspath(repo_path)
-    dirs = []
-    while True:
-        dirs.append(os.path.join(d, ".cargo"))
-        parent = os.path.dirname(d)
-        if parent == d:
-            break
-        d = parent
-    dirs.append(env.get("CARGO_HOME") or os.path.join(os.path.expanduser("~"), ".cargo"))
-    for c in dirs:
-        for name in ("config.toml", "config"):
-            f = os.path.realpath(os.path.join(c, name))
-            if os.path.isfile(f) and f not in seen:
-                seen.add(f)
-                found.append({"path": f, "sha256": file_sha256(f)})
+
+    def one(cargo_dir):
+        for name in ("config", "config.toml"):
+            f = os.path.join(cargo_dir, name)
+            if os.path.isfile(f):
+                return {"path": os.path.realpath(f), "sha256": file_sha256(f)}
+        return None
+
+    location = os.path.abspath(location)
+    found = list(own) if own is not None else [c for c in [one(os.path.join(location, ".cargo"))] if c]
+    seen = {c["path"] for c in found}
+    d = location
+    while os.path.dirname(d) != d:
+        d = os.path.dirname(d)
+        c = one(os.path.join(d, ".cargo"))
+        if c and c["path"] not in seen:
+            seen.add(c["path"])
+            found.append(c)
+    c = one(env.get("CARGO_HOME") or os.path.join(os.path.expanduser("~"), ".cargo"))
+    if c and c["path"] not in seen:
+        found.append(c)
     detail = {"vars": vars_, "configs": found}
-    distinct = []
-    for c in found:
-        if c["sha256"] not in distinct:
-            distinct.append(c["sha256"])
-    key = json.dumps({"vars": vars_, "configs": distinct}, sort_keys=True)
+    key = json.dumps({"vars": vars_, "configs": [c["sha256"] for c in found]}, sort_keys=True)
     return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16], detail
+
+
+def tree_cargo_config(repo, tree):
+    """The tree's own `.cargo/` config, as `build_env`'s `own`."""
+    for name in ("config", "config.toml"):
+        h = repo.blob_sha256(tree, ".cargo/" + name)
+        if h:
+            return [{"path": "<tree>/.cargo/" + name, "sha256": h}]
+    return []
 
 
 def env_difference(before, now):
@@ -633,28 +655,23 @@ def env_difference(before, now):
     a = [(c["path"], c["sha256"][:8]) for c in before["configs"]]
     b = [(c["path"], c["sha256"][:8]) for c in now["configs"]]
 
-    def contents(cs):
-        out = []
-        for _, h in cs:
-            if h not in out:
-                out.append(h)
-        return out
-
-    if contents(a) != contents(b):
+    if [h for _, h in a] != [h for _, h in b]:
         parts.append("cargo config %s -> %s" % (
             ", ".join(p for p, _ in a) or "none", ", ".join(p for p, _ in b) or "none"))
     return "; ".join(parts) or "no difference"
 
 
-def step_current(st, tc, lock, env):
+def step_current(st, tc, lock, envs):
     """Is this recorded step green under the toolchain, lock and build
-    environment in force now?"""
+    environment in force now? `envs` is one fingerprint, or the set a
+    verify accepts (the places a run of this tree would build)."""
+    envs = {envs} if isinstance(envs, str) else envs
     return (
         st is not None
         and st.get("status") == "pass"
         and st.get("toolchain") == tc
         and st.get("lock") == lock
-        and st.get("env") == env
+        and st.get("env") in envs
     )
 
 
@@ -805,7 +822,7 @@ class RunContext:
     def remaining(self):
         if self.budget is None:
             return None
-        return self.budget - (time.monotonic() - self.started)
+        return self.budget - (_clock() - self.started)
 
     def fits(self, estimate):
         """Start a step only when its estimate fits what is left of the budget.
@@ -835,7 +852,7 @@ class RunContext:
 
 
 def cmd_run(args, runner):
-    started = time.monotonic()
+    started = _clock()
     budget = args.budget if args.budget and args.budget > 0 else None
     deadline = None if budget is None else started + budget
     caller = Repo(args.repo, runner)
@@ -915,10 +932,10 @@ def hold_lock(path, deadline):
             fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return lf
         except OSError:
-            if deadline is not None and time.monotonic() >= deadline:
+            if deadline is not None and _clock() >= deadline:
                 lf.close()
                 return None
-            time.sleep(1.0)
+            _sleep(LOCK_POLL_SECS)
 
 
 def release_lock(lf):
@@ -1487,7 +1504,7 @@ def run_byte_identity(ctx, target_dir, head):
     # One base worktree serves every caller: hold it while it is checked out
     # at OUR base, built, and run (an older base binary may read its assets
     # from the worktree it was compiled in).
-    deadline = None if ctx.remaining() is None else time.monotonic() + ctx.remaining()
+    deadline = None if ctx.remaining() is None else _clock() + ctx.remaining()
     lf = hold_lock(os.path.join(store.path, "locks", "base-tree.lock"), deadline)
     if lf is None:
         out(step_line("CUT", "byte-identity", None, "waited for the base cache lock; run again"))
@@ -1605,6 +1622,7 @@ def bi_summary(e):
 
 
 def evaluate(rec, tc, lock, env, env_detail):
+    """`env` is the set of build environments acceptable now."""
     """(problems, number of green required steps) for a record, now."""
     problems = []
     steps = rec.get("steps", {})
@@ -1622,7 +1640,7 @@ def evaluate(rec, tc, lock, env, env_detail):
             stale_tc.append(name)
         elif st.get("lock") != lock:
             stale_lock.append(name)
-        elif st.get("env") != env:
+        elif st.get("env") not in env:
             stale_env.append(name)
     if failed:
         problems.append("failed: %s" % capped(failed, 5))
@@ -1665,12 +1683,22 @@ def cmd_verify(args, runner):
         what = "tree %s" % tree[:12]
     tc = toolchain(runner, repo.path)
     lock = repo.blob_sha256(tree, "Cargo.lock")
-    envfp, envdetail = build_env(repo.path)
+    # The build environments a run of this tree would see now: in place here,
+    # or -- for a tree named by --tree / --merged-with -- also materialised in
+    # the store's gate worktree. Both read the tree's own config from the tree.
+    if args.tree or args.merged_with:
+        own = tree_cargo_config(repo, tree)
+        envfp, envdetail = build_env(repo.path, own=own)
+        gate_fp, _ = build_env(os.path.join(store.path, "gate-tree"), own=own)
+        envs = {envfp, gate_fp}
+    else:
+        envfp, envdetail = build_env(repo.path)
+        envs = {envfp}
     rec = store.load(tree)
     if rec is None:
         print("RED   %s: no gate record. Run scripts/gate.py run" % what)
         return EXIT_RED
-    problems, n_required = evaluate(rec, tc, lock, envfp, envdetail)
+    problems, n_required = evaluate(rec, tc, lock, envs, envdetail)
     bi = rec.get("byte_identity", {})
     chosen = None
     if args.require and "byte-identity" in args.require:
@@ -1694,7 +1722,7 @@ def cmd_verify(args, runner):
             # The latest result against the base decides; an older green one
             # does not mask a newer red one.
             last = max(cands, key=lambda e: e.get("seq", 0))
-            if step_current(last, tc, lock, envfp):
+            if step_current(last, tc, lock, envs):
                 chosen = last
             else:
                 problems.append("byte-identity against %s not green: %s" % (base_note, bi_summary(last)))

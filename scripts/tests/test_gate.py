@@ -863,7 +863,19 @@ class MaterialisedTree(GateCase):
                                                  "test:lib+bins", "test:doc")}
         self.run_green()  # in place: records every step at 1.5 s
         self.world.calls.clear()
-        self.hold("gate-tree.lock", seconds=2.0)
+        # A fake clock that moves only when gate sleeps on the lock; the
+        # holder lets go at 2.0 fake seconds. No real time is involved.
+        lf = self.hold("gate-tree.lock")
+        now = [1000.0]
+
+        def fake_sleep(secs):
+            now[0] += secs
+            if now[0] >= 1002.0 and not lf.closed:
+                lf.close()
+
+        for name, value in (("_clock", lambda: now[0]), ("_sleep", fake_sleep), ("LOCK_POLL_SECS", 0.25)):
+            self.addCleanup(setattr, gate, name, getattr(gate, name))
+            setattr(gate, name, value)
         r = self.gate("run", "--budget", "3", "--tree", "main")
         self.assertEqual(r.code, 3, r)
         # 2 s of the 3 went on the wait: the first step always starts, the
@@ -1295,17 +1307,96 @@ class BuildEnvironment(GateCase):
         r = self.gate("verify")
         self.assertEqual(r.code, 0, r)
 
-    def test_an_identical_config_read_twice_is_the_same_environment(self):
-        # main/ holds a config; a worktree under it holds the same tracked file.
-        content = "[target.wasm32-unknown-unknown]\nrustflags = ['--cfg=wasm_js']\n"
+    def test_each_copy_of_a_config_counts(self):
+        # cargo concatenates arrays across config files, so a second copy of
+        # one config is a different environment from the copy alone.
+        content = "[build]\nrustflags = ['-Cdebug-assertions']\n"
         main = os.path.join(self.tmp, "m")
         wt = os.path.join(main, "wt")
         self.write(".cargo/config.toml", content, repo=main)
         self.write(".cargo/config.toml", content, repo=wt)
         env = {"CARGO_HOME": os.path.join(self.tmp, "cargo-home")}
-        self.assertEqual(gate.build_env(main, env)[0], gate.build_env(wt, env)[0])
-        self.write(".cargo/config.toml", content + "# local\n", repo=wt)
-        self.assertNotEqual(gate.build_env(main, env)[0], gate.build_env(wt, env)[0])
+        fp_main, d_main = gate.build_env(main, env)
+        fp_wt, d_wt = gate.build_env(wt, env)
+        self.assertNotEqual(fp_main, fp_wt)
+        self.assertEqual(len(d_main["configs"]), 1)
+        self.assertEqual(len(d_wt["configs"]), 2)
+
+    def test_one_config_per_directory_the_legacy_name_first(self):
+        env = {"CARGO_HOME": os.path.join(self.tmp, "cargo-home")}
+        where = os.path.join(self.tmp, "d")
+        self.write(".cargo/config", "[build]\njobs = 1\n", repo=where)
+        fp1, d1 = gate.build_env(where, env)
+        self.assertEqual([os.path.basename(c["path"]) for c in d1["configs"]], ["config"])
+        # cargo reads `config` when both exist, so `config.toml` beside it is inert.
+        self.write(".cargo/config.toml", "[build]\njobs = 2\n", repo=where)
+        self.assertEqual(gate.build_env(where, env)[0], fp1)
+
+    def test_a_legacy_config_in_a_parent_changes_the_key(self):
+        self.run_green()
+        self.write(".cargo/config", "[build]\nrustflags = ['-Dwarnings']\n", repo=self.tmp)
+        r = self.gate("verify")
+        self.assertEqual(r.code, 1, r)
+        self.assertHas(r, "cargo config none -> %s" % os.path.realpath(
+            os.path.join(self.tmp, ".cargo", "config")))
+
+    def test_rustc_bootstrap_changes_the_key(self):
+        self.run_green()
+        self.setenv("RUSTC_BOOTSTRAP", "1")
+        r = self.gate("verify")
+        self.assertEqual(r.code, 1, r)
+        self.assertHas(r, "RUSTC_BOOTSTRAP")
+
+    def worktree_with_tracked_config(self):
+        """The production layout: a tracked .cargo/config.toml, and a card
+        worktree under the main checkout, which reads main's copy too."""
+        self.write(".cargo/config.toml", "[target.wasm32-unknown-unknown]\nrustflags = ['--cfg=wasm_js']\n")
+        self.write(".gitignore", "target/\n.gate-records/\n.claude/\n")
+        self.commit("tracked cargo config")
+        wt = os.path.join(self.repo, ".claude", "worktrees", "wt")
+        sh_git(self.repo, "worktree", "add", "-q", "-b", "card/w", wt)
+        return wt
+
+    def test_in_place_and_materialised_under_main_read_the_same_copies(self):
+        wt = self.worktree_with_tracked_config()
+        self.run_green(repo=wt)
+        self.world.calls.clear()
+        r = self.run_green("--tree", "HEAD", repo=wt)  # the gate worktree: same copies, reuse
+        self.assertEqual(self.world.cargo_steps(), [])
+        r = self.gate("verify", "--merged-with", "main", repo=wt)
+        self.assertEqual(r.code, 0, r)
+
+    def test_a_record_from_a_gate_worktree_elsewhere_verifies_by_tree_only(self):
+        # A store outside the main checkout puts the gate worktree where it
+        # reads one copy, not two: its record is for THAT environment. verify
+        # --tree accepts it (it is where a run of the tree builds); a plain
+        # verify from the worktree, which reads two copies, does not.
+        wt = self.worktree_with_tracked_config()
+        self.setenv("GATE_RECORDS_DIR", os.path.join(self.tmp, "outside-store"))
+        self.run_green("--tree", "HEAD", repo=wt)
+        r = self.gate("verify", "--tree", "HEAD", repo=wt)
+        self.assertEqual(r.code, 0, r)
+        r = self.gate("verify", repo=wt)
+        self.assertEqual(r.code, 1, r)
+        self.assertHas(r, "cargo config")
+
+    def bi_world(self):
+        base = sh_git(self.repo, "rev-parse", "HEAD")
+        sh_git(self.repo, "update-ref", "refs/remotes/origin/main", base)
+        self.write("src/lib.rs", "// the card\n")
+        self.commit("card")
+
+    def test_a_byte_identity_result_from_another_environment_is_neither_reused_nor_verified(self):
+        self.bi_world()
+        self.assertEqual(self.gate("run", "--budget", "0", "--byte-identity", "--seeds", "1").code, 0)
+        self.setenv("RUSTFLAGS", "-C debuginfo=0")
+        self.assertEqual(self.gate("run", "--budget", "0").code, 0)  # steps re-run, no byte-identity
+        r = self.gate("verify", "--require", "byte-identity")
+        self.assertEqual(r.code, 1, r)
+        self.assertHas(r, "not green")
+        self.world.calls.clear()
+        self.assertEqual(self.gate("run", "--budget", "0", "--byte-identity", "--seeds", "1").code, 0)
+        self.assertTrue([c for c in self.world.streamed() if os.path.basename(c[0]) == "arenasim"])
 
     def test_a_profile_variable_changes_the_key(self):
         self.run_green()
