@@ -1812,7 +1812,8 @@ scripts/gate.py show [--step test:registration_audit]   # the record, or one ste
   The record names its source (`sources`: the head, and the ref and its SHA).
 - **One run at a time** per checkout, and on the gate worktree: each holds a
   lock, and waiting for it counts against the budget. A signal to gate.py ends
-  its cargo; a cargo a SIGKILLed run left behind is reaped by the next run.
+  its cargo; a process a SIGKILLed run left behind is reaped by the next run,
+  only when its pid AND start time still match (a reused pid is never killed).
   `run` refuses a store inside a checkout that does not ignore `.gate-records/`.
 - **Re-run it until it says GREEN or RED.** Each call stops inside a 540 s
   budget (`--budget`) and exits 3 (INCOMPLETE); the next call skips every step

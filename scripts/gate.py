@@ -139,7 +139,8 @@ FAILED_TEST_RE = re.compile(r"^test (\S+) \.\.\. FAILED")
 RESULT_OK_RE = re.compile(r"^test result: ok\.")
 RESULT_FAILED_RE = re.compile(r"^test result: FAILED\.")
 COMPILE_ERROR_RE = re.compile(r"^error(\[E\d+\])?:")
-ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+# CSI sequences (colours) and charset designators (rustfmt's sgr0 ends ESC ( B).
+ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|[()][0-9A-Za-z])")
 
 
 def clean(line):
@@ -230,8 +231,12 @@ class Runner:
                 return Outcome(127, False, [(0.0, str(exc))], 0.0)
             _LIVE_GROUPS.add(proc.pid)
             if self.pidfile:
-                with open(self.pidfile, "w") as pf:
-                    pf.write("%d\n" % proc.pid)
+                # The group AND its leader's start time: a later run reaps
+                # only that exact process, never one that reused the pid.
+                line = "%d\t%s\n" % (proc.pid, process_start(self, proc.pid))
+                with open(self.pidfile + ".tmp", "w") as pf:
+                    pf.write(line)
+                os.replace(self.pidfile + ".tmp", self.pidfile)
             try:
                 return self._pump(proc, log, start, lines, timeout)
             finally:
@@ -401,26 +406,36 @@ def ensure_store_ignored(runner, store_path):
             % (store_path, top))
 
 
+def process_start(runner, pid):
+    """A process's start time (`ps -o lstart`), or "" when it is gone."""
+    rc, out, _ = runner.capture(["ps", "-o", "lstart=", "-p", str(pid)], cwd="/")
+    return out.strip() if rc == 0 else ""
+
+
 def reap_orphan(runner, pidfile, out):
-    """Kill the cargo a SIGKILLed gate.py left running (its group is in
-    `pidfile`). Called only while holding the lock that pidfile belongs to,
-    so no live run can own that group."""
+    """Kill the child a SIGKILLed gate.py left running.
+
+    `pidfile` holds its process group and its leader's start time. Called
+    only while holding the lock that pidfile belongs to, so no live run owns
+    that group; and the group is killed only when a process with that id AND
+    that start time is still there, so a pid reused since is never touched.
+    """
     if not os.path.exists(pidfile):
         return
     try:
         with open(pidfile) as f:
-            pgid = int(f.read().strip() or 0)
+            pgid_s, _, started = f.read().rstrip("\n").partition("\t")
+        pgid = int(pgid_s or 0)
     except (OSError, ValueError):
-        pgid = 0
+        pgid, started = 0, ""
     os.remove(pidfile)
-    if pgid <= 1:
+    if pgid <= 1 or not started:
         return
-    rc, comm, _ = runner.capture(["ps", "-o", "comm=", "-p", str(pgid)], cwd="/")
-    if rc != 0 or os.path.basename(comm.strip()) != "cargo":
-        return  # gone, or the id now belongs to something that is not ours
+    if process_start(runner, pgid) != started:
+        return  # gone, or the id now belongs to another process
     try:
         os.killpg(pgid, signal.SIGKILL)
-        out("note  killed the cargo an earlier, killed run left behind (process group %d)" % pgid)
+        out("note  killed the process group %d an earlier, killed run left behind" % pgid)
     except OSError:
         pass
 

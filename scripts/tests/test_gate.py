@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -121,7 +123,8 @@ class FakeRunner(gate.Runner):
             p = subprocess.run(cmd, cwd=cwd, env=GIT_ENV, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             return p.returncode, p.stdout.decode(), p.stderr.decode()
         self.w.captured.append(cmd)
-        target_dir = (env if env is not None else os.environ).get("CARGO_TARGET_DIR")
+        # Never the caller's environment: only what gate passed, else cwd.
+        target_dir = (env or {}).get("CARGO_TARGET_DIR")
         if cmd[:2] == ["rustc", "-V"]:
             return 0, self.w.toolchain + "\n", ""
         if cmd[:2] == ["cargo", "metadata"]:
@@ -142,9 +145,9 @@ class FakeRunner(gate.Runner):
 
     def stream(self, cmd, cwd, log_path, timeout=None, env=None):
         self.w.calls.append((cmd, cwd))
-        self.w.stream_envs.append((env if env is not None else os.environ).get("CARGO_TARGET_DIR"))
+        self.w.stream_envs.append((env or {}).get("CARGO_TARGET_DIR"))
         if cmd[0] == "cargo":
-            out = self._cargo(cmd, cwd, env if env is not None else dict(os.environ))
+            out = self._cargo(cmd, cwd, env or {})
         elif os.path.basename(cmd[0]) == "arenasim":
             out = self._binary(cmd)
         else:
@@ -262,10 +265,53 @@ class FakeRunner(gate.Runner):
         return gate.Outcome(0, False, [], 0.1)
 
 
+def _killpg_quietly(pgid):
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def live_process(case):
+    """A real sleeping process in its own session, killed when `case` ends."""
+    p = subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
+    case.addCleanup(lambda: p.poll() is None and os.killpg(p.pid, signal.SIGKILL))
+    return p
+
+
+def start_time(pid):
+    return subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], stdout=subprocess.PIPE,
+                          check=True).stdout.decode().strip()
+
+
+def write_pidfile(path, pgid, started):
+    with open(path, "w") as f:
+        f.write("%d\t%s\n" % (pgid, started))
+
+
+def scrub_cargo_environment(case):
+    """Take the caller's cargo and rust variables out of os.environ for one
+    test, and put them back after. cargo hands a test its own environment
+    (a materialised gate sets CARGO_TARGET_DIR), and this suite must neither
+    read it nor write into a target dir it names."""
+    saved = {k: v for k, v in os.environ.items()
+             if k.startswith(("CARGO_", "RUST")) or k in ("GATE_RECORDS_DIR",)}
+    for k in saved:
+        del os.environ[k]
+
+    def restore():
+        for k in [k for k in os.environ if k.startswith(("CARGO_", "RUST")) or k == "GATE_RECORDS_DIR"]:
+            del os.environ[k]
+        os.environ.update(saved)
+
+    case.addCleanup(restore)
+
+
 class GateCase(ScriptTestCase):
     def setUp(self):
         install_no_subprocess(gate)
-        self.saved_env = os.environ.pop("GATE_RECORDS_DIR", None)
+        scrub_cargo_environment(self)
+        self.saved_env = None
         self.tmp = self.temp_dir("gate-fixture-")
         git_env(self.tmp)
         self.repo = os.path.join(self.tmp, "main")
@@ -848,32 +894,24 @@ class MaterialisedTree(GateCase):
         self.assertEqual(set(cargo_envs), {own})
         self.assertFalse(os.path.exists(shared))
 
-    def test_an_orphaned_cargo_from_a_killed_run_is_reaped(self):
-        import signal as _sig
-        import time as _time
-        # A process named cargo: a symlink, since a COPIED system binary is
-        # killed on exec (code signing), which would make this pass vacuously.
-        fake_cargo = os.path.join(self.tmp, "bin", "cargo")
-        os.makedirs(os.path.dirname(fake_cargo))
-        os.symlink("/bin/sleep", fake_cargo)
-        orphan = subprocess.Popen([fake_cargo, "60"], start_new_session=True)
-        self.addCleanup(lambda: orphan.poll() is None and os.killpg(orphan.pid, _sig.SIGKILL))
-        bystander = subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
-        self.addCleanup(lambda: bystander.poll() is None and os.killpg(bystander.pid, _sig.SIGKILL))
-        os.makedirs(os.path.join(self.store(), "locks"), exist_ok=True)
-        with open(os.path.join(self.store(), "locks", "gate-tree.child"), "w") as f:
-            f.write("%d\n" % orphan.pid)
-        _time.sleep(0.3)
-        self.assertIsNone(orphan.poll())  # alive: the kill below is the reaper's
-        self.assertIsNone(bystander.poll())
+    def test_an_orphan_from_a_killed_run_is_reaped_only_if_it_is_the_same_process(self):
+        orphan = live_process(self)
+        bystander = live_process(self)
+        stale = live_process(self)
+        pidfile = os.path.join(self.store(), "locks", "gate-tree.child")
+        os.makedirs(os.path.dirname(pidfile), exist_ok=True)
+        write_pidfile(pidfile, orphan.pid, start_time(orphan.pid))
         r = self.run_green("--tree", "main")
-        self.assertHas(r, "killed the cargo an earlier, killed run left behind")
-        self.assertEqual(orphan.wait(timeout=10), -_sig.SIGKILL)
-        # Something that is not cargo is never killed, whatever the file says.
-        with open(os.path.join(self.store(), "locks", "gate-tree.child"), "w") as f:
-            f.write("%d\n" % bystander.pid)
+        self.assertHas(r, "killed the process group %d" % orphan.pid)
+        self.assertEqual(orphan.wait(timeout=10), -signal.SIGKILL)
+        # The id with ANOTHER start time is a reused pid: never killed.
+        write_pidfile(pidfile, bystander.pid, "Thu Jan  1 00:00:00 1970")
         self.run_green("--tree", "main~1")
         self.assertIsNone(bystander.poll())
+        # A pidfile with no start time names nothing it can prove is its own.
+        write_pidfile(pidfile, stale.pid, "")
+        self.run_green("--tree", "main", "--force")
+        self.assertIsNone(stale.poll())
 
 
 class StoreMustBeIgnored(GateCase):
@@ -897,6 +935,69 @@ class StoreMustBeIgnored(GateCase):
         self.assertEqual(r.code, 3, r)
         self.assertHas(r, "another gate.py run holds this checkout")
         self.assertEqual(self.world.cargo_steps(), [])
+
+
+class InPlaceReap(GateCase):
+    def test_an_in_place_runs_orphan_is_reaped(self):
+        import hashlib
+        orphan = live_process(self)
+        name = "run-%s.child" % hashlib.sha1(os.path.abspath(self.repo).encode()).hexdigest()[:12]
+        os.makedirs(os.path.join(self.store(), "locks"))
+        write_pidfile(os.path.join(self.store(), "locks", name), orphan.pid, start_time(orphan.pid))
+        r = self.run_green()
+        self.assertHas(r, "killed the process group %d" % orphan.pid)
+        self.assertEqual(orphan.wait(timeout=10), -signal.SIGKILL)
+
+
+class CallerCargoEnvironment(GateCase):
+    """The suite never reads the caller's cargo environment, nor writes into
+    a target dir it names (a materialised gate runs this suite under its own
+    CARGO_TARGET_DIR)."""
+
+    def test_a_callers_target_dir_is_neither_read_nor_written(self):
+        sentinel = os.path.join(self.tmp, "sentinel-target")
+        os.environ["CARGO_TARGET_DIR"] = sentinel  # after setUp's scrub; restored by it
+        base = sh_git(self.repo, "rev-parse", "HEAD")
+        sh_git(self.repo, "update-ref", "refs/remotes/origin/main", base)
+        self.write("src/lib.rs", "// the card\n")
+        self.commit("card")
+        r = self.gate("run", "--budget", "0", "--byte-identity", "--seeds", "1")
+        self.assertEqual(r.code, 0, r)
+        r = self.gate("run", "--budget", "0", "--tree", "HEAD", "--force")
+        self.assertEqual(r.code, 0, r)
+        self.assertFalse(os.path.exists(sentinel))
+
+    def test_the_suite_passes_under_a_callers_target_dir(self):
+        # The way cargo runs it: a fresh interpreter whose environment names a
+        # target dir. The cases that build and copy a binary are the ones it
+        # broke.
+        sentinel = os.path.join(self.temp_dir("gate-sentinel-"), "target")
+        env = dict(os.environ, CARGO_TARGET_DIR=sentinel)
+        names = ["VacuityAndArms.test_the_tree_arm_runs_a_copy_made_right_after_its_build",
+                 "ByteIdentity.test_identical_arms_pass_with_their_counts",
+                 "MaterialisedTree.test_the_merge_is_gated_in_a_store_worktree_never_the_callers"]
+        p = subprocess.run([sys.executable, os.path.abspath(__file__)] + names, env=env,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.assertEqual(p.returncode, 0, p.stdout.decode()[-3000:])
+        self.assertIn("Ran 3 tests", p.stdout.decode())
+        self.assertFalse(os.path.exists(sentinel))
+
+
+class ByteIdentityUnderAnotherToolchain(GateCase):
+    def test_a_byte_identity_result_from_another_toolchain_is_neither_reused_nor_verified(self):
+        base = sh_git(self.repo, "rev-parse", "HEAD")
+        sh_git(self.repo, "update-ref", "refs/remotes/origin/main", base)
+        self.write("src/lib.rs", "// the card\n")
+        self.commit("card")
+        self.assertEqual(self.gate("run", "--budget", "0", "--byte-identity", "--seeds", "1").code, 0)
+        self.world.toolchain = "rustc 1.99.0 (fixture)"
+        self.assertEqual(self.gate("run", "--budget", "0").code, 0)  # steps re-run, no byte-identity
+        r = self.gate("verify", "--require", "byte-identity")
+        self.assertEqual(r.code, 1, r)
+        self.assertHas(r, "not green")
+        self.world.calls.clear()
+        self.assertEqual(self.gate("run", "--budget", "0", "--byte-identity", "--seeds", "1").code, 0)
+        self.assertTrue([c for c in self.world.streamed() if os.path.basename(c[0]) == "arenasim"])
 
 
 class ShowStep(GateCase):
@@ -969,7 +1070,7 @@ class NoEvidenceIsNoPass(GateCase):
 
 class ColourAndReadOnly(GateCase):
     def test_a_failure_tail_has_no_colour_codes(self):
-        self.world.fail_steps = {"fmt": ["Diff in src/lib.rs at line 1:", "\x1b[31m-old\x1b[0m",
+        self.world.fail_steps = {"fmt": ["Diff in src/lib.rs at line 1:", "\x1b[31m-old\x1b(B\x1b[m",
                                          "\x1b[32m+new\x1b[0m"]}
         r = self.gate("run", "--budget", "0")
         self.assertEqual(r.code, 1, r)
@@ -1247,8 +1348,83 @@ class RealRunner(ScriptTestCase):
                        os.path.join(self.tmp, "log"))
         self.assertEqual(res.rc, 0)
         printed = [ln.strip() for _, ln in res.lines if ln.strip()]
-        self.assertEqual(printed[0], printed[1])  # the file held the child's own group
+        pgid, started = printed[0].split("\t")
+        self.assertEqual(pgid, printed[1])  # the file held the child's own group
+        self.assertTrue(started)  # and its leader's start time
         self.assertFalse(os.path.exists(pidfile))
+
+    def test_a_running_child_is_tracked_while_it_runs(self):
+        seen = []
+        r = gate.Runner()
+        r.pidfile = os.path.join(self.tmp, "child")
+        import threading
+        t = threading.Thread(target=lambda: seen.append(
+            r.stream(["/bin/sh", "-c", "sleep 1; echo done"], self.tmp, os.path.join(self.tmp, "log"))))
+        t.start()
+        deadline = time.monotonic() + 5
+        while not os.path.exists(r.pidfile) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        with open(r.pidfile) as f:
+            pgid = int(f.read().split("\t")[0])
+        live = set(gate._LIVE_GROUPS)
+        t.join(10)
+        self.assertIn(pgid, live)
+        self.assertNotIn(pgid, gate._LIVE_GROUPS)
+        self.assertEqual(seen[0].rc, 0)
+
+    def test_sigterm_to_a_running_gate_ends_its_cargo(self):
+        # A real gate.py, its cargo a fake that sleeps: SIGTERM gate.py, and
+        # cargo's process group must be gone with it.
+        repo = os.path.join(self.tmp, "repo")
+        os.makedirs(repo)
+        git_env(self.tmp)
+        sh_git(repo, "init", "-q", "-b", "main")
+        with open(os.path.join(repo, ".gitignore"), "w") as f:
+            f.write("target/\n.gate-records/\n")
+        with open(os.path.join(repo, "Cargo.lock"), "w") as f:
+            f.write("# lock\n")
+        sh_git(repo, "add", "-A")
+        sh_git(repo, "commit", "-q", "-m", "init")
+        fakebin = os.path.join(self.tmp, "fakebin")
+        os.makedirs(fakebin)
+        meta = json.dumps({"workspace_root": repo, "target_directory": os.path.join(repo, "target"),
+                           "packages": [{"targets": [{"name": "t", "kind": ["test"],
+                                                       "src_path": os.path.join(repo, "tests/t.rs")}]}]})
+        with open(os.path.join(fakebin, "cargo"), "w") as f:
+            f.write("#!/bin/sh\nif [ \"$1\" = metadata ]; then echo '%s'; exit 0; fi\n"
+                    "exec /bin/sleep 60\n" % meta)
+        with open(os.path.join(fakebin, "rustc"), "w") as f:
+            f.write("#!/bin/sh\necho 'rustc 0.0.0 (fake)'\n")
+        for n in ("cargo", "rustc"):
+            os.chmod(os.path.join(fakebin, n), 0o755)
+        env = dict(GIT_ENV, PATH=fakebin + os.pathsep + os.environ.get("PATH", ""))
+        env.pop("GATE_RECORDS_DIR", None)
+        gp = subprocess.Popen([sys.executable, gate.__file__, "-C", repo, "run", "--budget", "0"],
+                              env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              start_new_session=True)
+        self.addCleanup(lambda: gp.poll() is None and os.killpg(gp.pid, signal.SIGKILL))
+        locks = os.path.join(repo, ".gate-records", "locks")
+        deadline = time.monotonic() + 20
+        pidfiles = []
+        while time.monotonic() < deadline and not pidfiles:
+            if os.path.isdir(locks):
+                pidfiles = [n for n in os.listdir(locks) if n.endswith(".child")]
+            time.sleep(0.05)
+        self.assertTrue(pidfiles, "gate.py never started its cargo")
+        with open(os.path.join(locks, pidfiles[0])) as f:
+            pgid = int(f.read().split("\t")[0])
+        self.addCleanup(lambda: _killpg_quietly(pgid))
+        os.kill(gp.pid, signal.SIGTERM)
+        self.assertEqual(gp.wait(timeout=20), 143)
+        deadline = time.monotonic() + 5
+        alive = True
+        while alive and time.monotonic() < deadline:
+            try:
+                os.killpg(pgid, 0)
+                time.sleep(0.05)
+            except OSError:
+                alive = False
+        self.assertFalse(alive, "cargo's process group outlived a SIGTERM to gate.py")
 
     def test_a_signal_to_gate_ends_its_children(self):
         child = subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
