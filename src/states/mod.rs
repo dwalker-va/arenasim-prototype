@@ -283,6 +283,7 @@ impl Plugin for StatesPlugin {
                     play_match::load_spell_icons,
                     configure_match_ui::load_class_icons,
                     animation_sandbox::restage_on_config_change,
+                    animation_sandbox::restage_caster_for_entry,
                     animation_sandbox::playback::sustain_staged_units,
                     animation_sandbox::playback::drive_playback,
                     animation_sandbox::playback::position_caster,
@@ -465,6 +466,17 @@ impl Plugin for StatesPlugin {
         .add_systems(
             FixedUpdate,
             play_match::spawn_heroic_strike_flourish
+                .after(CombatSystemPhase::CombatResolution)
+                .before(play_match::consume_swing_signals)
+                .run_if(in_combat_scene),
+        )
+        // Hand of Justice's crescents (AS-434, `hand_of_justice.rs`), read
+        // off a landed extra swing's `ExtraSwingLanded` — on the SAME marker
+        // `consume_swing_signals` despawns, so `.before` it is a real
+        // dependency.
+        .add_systems(
+            FixedUpdate,
+            play_match::spawn_extra_swing_crescents
                 .after(CombatSystemPhase::CombatResolution)
                 .before(play_match::consume_swing_signals)
                 .run_if(in_combat_scene),
@@ -1025,6 +1037,9 @@ impl Plugin for StatesPlugin {
                 // The Medallion's gold ribbon, on its wearer's drawn body
                 // (`dispel_ribbon.rs`, AS-432).
                 play_match::place_medallion_ribbons,
+                // Hand of Justice's crescents, on the wearer's drawn body
+                // (`hand_of_justice.rs`, AS-434).
+                play_match::place_anchored_crescents,
             )
                 .in_set(play_match::BodyPlacement),
         )
