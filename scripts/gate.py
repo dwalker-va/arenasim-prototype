@@ -239,16 +239,37 @@ class Runner:
             if self.pidfile:
                 # The group AND its leader's start time: a later run reaps
                 # only that exact process, never one that reused the pid.
-                line = "%d\t%s\n" % (proc.pid, process_start(self, proc.pid))
-                with open(self.pidfile + ".tmp", "w") as pf:
-                    pf.write(line)
-                os.replace(self.pidfile + ".tmp", self.pidfile)
+                self._note_child(proc.pid, process_start(self, proc.pid))
             try:
                 return self._pump(proc, log, start, lines, timeout)
             finally:
                 _LIVE_GROUPS.discard(proc.pid)
-                if self.pidfile and os.path.exists(self.pidfile):
+                if self.pidfile:
+                    self._note_child(proc.pid, None)
+
+    def _note_child(self, pgid, started):
+        """Add (`started`) or drop (None) one child in the pidfile.
+
+        Byte-identity runs several children at once from threads, so the
+        file lists every live one, one `pgid<TAB>start` line each, rewritten
+        whole under a lock.
+        """
+        if "_children" not in self.__dict__:
+            self._children, self._children_lock = {}, threading.Lock()
+        with self._children_lock:
+            if started is None:
+                self._children.pop(pgid, None)
+            else:
+                self._children[pgid] = started
+            if not self._children:
+                if os.path.exists(self.pidfile):
                     os.remove(self.pidfile)
+                return
+            tmp = "%s.tmp.%d" % (self.pidfile, os.getpid())
+            with open(tmp, "w") as pf:
+                for g, st in sorted(self._children.items()):
+                    pf.write("%d\t%s\n" % (g, st))
+            os.replace(tmp, self.pidfile)
 
     def _pump(self, proc, log, start, lines, timeout):
         q = queue.Queue()
@@ -419,31 +440,36 @@ def process_start(runner, pid):
 
 
 def reap_orphan(runner, pidfile, out):
-    """Kill the child a SIGKILLed gate.py left running.
+    """Kill the children a SIGKILLed gate.py left running.
 
-    `pidfile` holds its process group and its leader's start time. Called
+    `pidfile` holds one `pgid<TAB>start` line per child that was live. Called
     only while holding the lock that pidfile belongs to, so no live run owns
-    that group; and the group is killed only when a process with that id AND
+    those groups; and a group is killed only when a process with that id AND
     that start time is still there, so a pid reused since is never touched.
     """
     if not os.path.exists(pidfile):
         return
     try:
         with open(pidfile) as f:
-            pgid_s, _, started = f.read().rstrip("\n").partition("\t")
-        pgid = int(pgid_s or 0)
-    except (OSError, ValueError):
-        pgid, started = 0, ""
-    os.remove(pidfile)
-    if pgid <= 1 or not started:
-        return
-    if process_start(runner, pgid) != started:
-        return  # gone, or the id now belongs to another process
-    try:
-        os.killpg(pgid, signal.SIGKILL)
-        out("note  killed the process group %d an earlier, killed run left behind" % pgid)
+            text = f.read()
     except OSError:
-        pass
+        text = ""
+    os.remove(pidfile)
+    for line in text.splitlines():
+        pgid_s, _, started = line.partition("\t")
+        try:
+            pgid = int(pgid_s)
+        except ValueError:
+            continue
+        if pgid <= 1 or not started:
+            continue
+        if process_start(runner, pgid) != started:
+            continue  # gone, or the id now belongs to another process
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+            out("note  killed the process group %d an earlier, killed run left behind" % pgid)
+        except OSError:
+            pass
 
 
 def now_iso():

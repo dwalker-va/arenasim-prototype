@@ -917,10 +917,13 @@ class MaterialisedTree(GateCase):
         stale = live_process(self)
         pidfile = os.path.join(self.store(), "locks", "gate-tree.child")
         os.makedirs(os.path.dirname(pidfile), exist_ok=True)
-        write_pidfile(pidfile, orphan.pid, start_time(orphan.pid))
+        with open(pidfile, "w") as f:  # two children were live: one ours, one a reused pid
+            f.write("%d\tThu Jan  1 00:00:00 1970\n%d\t%s\n"
+                    % (bystander.pid, orphan.pid, start_time(orphan.pid)))
         r = self.run_green("--tree", "main")
         self.assertHas(r, "killed the process group %d" % orphan.pid)
         self.assertEqual(orphan.wait(timeout=10), -signal.SIGKILL)
+        self.assertIsNone(bystander.poll())
         # The id with ANOTHER start time is a reused pid: never killed.
         write_pidfile(pidfile, bystander.pid, "Thu Jan  1 00:00:00 1970")
         self.run_green("--tree", "main~1")
@@ -1521,6 +1524,21 @@ class RealRunner(ScriptTestCase):
             except OSError:
                 alive = False
         self.assertFalse(alive, "cargo's process group outlived a SIGTERM to gate.py")
+
+    def test_concurrent_children_are_all_listed_in_the_pidfile(self):
+        # Byte-identity streams its logs from a thread pool: every live child
+        # must be in the pidfile at once, and the writes must not collide.
+        import concurrent.futures
+        r = gate.Runner()
+        r.pidfile = os.path.join(self.tmp, "child")
+        cmd = ["/bin/sh", "-c", "sleep 1; cat %s" % r.pidfile]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            outs = list(pool.map(lambda i: r.stream(cmd, self.tmp, os.path.join(self.tmp, "log%d" % i)),
+                                 range(4)))
+        self.assertEqual([o.rc for o in outs], [0, 0, 0, 0])
+        listed = max(len([ln for _, ln in o.lines if "\t" in ln]) for o in outs)
+        self.assertEqual(listed, 4)  # all four groups were in the file together
+        self.assertFalse(os.path.exists(r.pidfile))
 
     def test_a_signal_to_gate_ends_its_children(self):
         child = subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
