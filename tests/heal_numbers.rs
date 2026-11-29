@@ -5,7 +5,7 @@
 //! number (`heal_numbers::heal_number_text`). Every heal number is spawned
 //! through `heal_numbers`, whichever family the heal belongs to. Here: the
 //! direct heals (a cast's, Holy Shock's and Holy Nova's), heal over time
-//! ticks, blooms and leech heals, staged at each site, and whole seeded
+//! ticks, blooms, leech heals and Devour Magic's, staged at each site, and whole seeded
 //! matches; and a reader of `src/` that fails on the heal green named outside
 //! `heal_numbers`. A killing-blow save's heal is pinned in
 //! `tests/guardian_spirit_visual_probes.rs`.
@@ -114,20 +114,33 @@ struct HealLine {
     bloom: bool,
 }
 
-/// Devour Magic's self heal floats no number of any kind, and never has: its
-/// site (`process_dispels`) logs the heal and spawns no floating text. It is
-/// the one heal line the comparison sets aside.
-const FLOATS_NO_NUMBER: &str = " from Devour Magic";
+/// Devour Magic's self heal: "[DEVOUR] <felhunter> heals for N from Devour
+/// Magic" (`process_dispels`).
+const DEVOUR_HEAL: &str = " from Devour Magic";
 
 /// Every heal line of `log`. A line in a shape this cannot read fails the
 /// test, so no heal is quietly left out of the comparison.
 fn heal_lines(log: &str) -> Vec<HealLine> {
     log.lines()
-        .filter(|l| l.contains("] [HEAL] ") && !l.contains(FLOATS_NO_NUMBER))
+        .filter(|l| l.contains("] [HEAL] "))
         .map(|l| {
             let stamp = l[1..l.find("s]").expect("a stamp")].trim().to_string();
             let message = &l[l.find("] [HEAL] ").unwrap() + "] [HEAL] ".len()..];
             let unread = || panic!("an unread heal line: {l}");
+            if let Some(devour) = message.strip_suffix(DEVOUR_HEAL) {
+                let (head, amount) = devour.rsplit_once(" heals for ").unwrap_or_else(unread);
+                let to = head
+                    .strip_prefix("[DEVOUR] ")
+                    .unwrap_or_else(|| panic!("an unread heal line: {l}"));
+                return HealLine {
+                    stamp,
+                    ability: "Devour Magic".to_string(),
+                    to: to.to_string(),
+                    amount: amount.to_string(),
+                    crit: false,
+                    bloom: false,
+                };
+            }
             let (head, amount) = message.rsplit_once(" for ").unwrap_or_else(unread);
             let crit = head.contains(" CRITICALLY heals");
             let bloom = head.contains(" blooms on ");
@@ -258,6 +271,18 @@ fn held(secs: f32) -> Aura {
         duration: secs,
         break_on_damage_threshold: -1.0,
         ability_name: "Staged Stun".into(),
+        ..Default::default()
+    }
+}
+
+/// An armor buff of nothing, for `secs`: an aura that changes nothing.
+fn inert(secs: f32) -> Aura {
+    Aura {
+        effect_type: AuraType::ArmorIncrease,
+        duration: secs,
+        magnitude: 0.0,
+        break_on_damage_threshold: -1.0,
+        ability_name: "Staged Inert".into(),
         ..Default::default()
     }
 }
@@ -743,6 +768,104 @@ fn a_leech_heal_that_rounds_to_nothing_floats_nothing() {
     );
     assert_eq!(heals[0].stamp, ticks[0]);
     assert_eq!(run.numbers_at(&ticks[0], LOCK_ID), Vec::<&str>::new());
+    run.assert_heal_numbers_follow_the_rule();
+}
+
+// --- Dispel heal: Devour Magic's self heal --------------------------------
+
+const FELHUNTER: Unit = Unit::pet_of(1, 0);
+const FELHUNTER_ID: &str = "Team 1 Felhunter #1";
+
+/// A Warlock slowed by the held Mage's Frostbolt, its Felhunter `missing`
+/// below full at its side: the Felhunter devours the slow as the gates open,
+/// and Devour Magic heals it (`process_dispels`). Returns the run and the
+/// stamp of the devour.
+fn devour(missing_health: f32) -> (Run, String) {
+    let config = HeadlessMatchConfig {
+        team1: vec!["Warlock".into()],
+        team2: vec!["Mage".into()],
+        random_seed: Some(515),
+        max_duration_secs: 2.0,
+        ..Default::default()
+    };
+    let stage = Stage::new()
+        .place(LOCK, -10.0, 0.0)
+        .place(FELHUNTER, -8.0, 2.0)
+        .place(FOE, 30.0, 0.0)
+        .aura(FOE, held(7.0))
+        .world(missing(FELHUNTER, missing_health))
+        // `process_dispels` heals only a unit that carries `ActiveAuras`, so
+        // the Felhunter wears an aura that does nothing.
+        .aura(FELHUNTER, inert(7.0))
+        .land(LOCK, AbilityType::Frostbolt, FOE);
+    let run = Run::play(config, stage);
+    let devours: Vec<String> = run
+        .played
+        .log
+        .lines()
+        .filter(|l| l.contains("[DEVOUR] Frostbolt removed from Team 1 Warlock #1"))
+        .map(|l| l[1..l.find("s]").unwrap()].trim().to_string())
+        .collect();
+    assert_eq!(
+        devours.len(),
+        1,
+        "one devour:
+{}",
+        run.played.log
+    );
+    (run, devours[0].clone())
+}
+
+/// A Felhunter at full health: Devour Magic's heal lands nothing — no line
+/// (`process_dispels` logs it only when it lands something) and no number.
+#[test]
+fn a_fully_overhealed_devour_magic_floats_nothing() {
+    let (run, stamp) = devour(0.0);
+    assert_eq!(
+        run.lines_of("Devour Magic").len(),
+        0,
+        "no heal line:\n{}",
+        run.played.log
+    );
+    assert_eq!(run.numbers_at(&stamp, FELHUNTER_ID), Vec::<&str>::new());
+    run.assert_heal_numbers_follow_the_rule();
+}
+
+/// A Felhunter 3 below full: Devour Magic's heal lands 3, and floats "+3"
+/// over the Felhunter.
+#[test]
+fn a_partly_overhealed_devour_magic_floats_what_it_landed() {
+    let (run, stamp) = devour(3.0);
+    let heals = run.lines_of("Devour Magic");
+    assert_eq!(heals.len(), 1, "the devour healed:\n{}", run.played.log);
+    assert_eq!(
+        (
+            heals[0].stamp.as_str(),
+            heals[0].to.as_str(),
+            heals[0].amount.as_str()
+        ),
+        (stamp.as_str(), FELHUNTER_ID, "3")
+    );
+    assert_eq!(run.numbers_at(&stamp, FELHUNTER_ID), vec!["+3"]);
+    run.assert_heal_numbers_follow_the_rule();
+}
+
+/// A Felhunter a third of a point below full: Devour Magic's heal lands that
+/// third, which the log prints as "for 0" and which floats no number.
+#[test]
+fn a_devour_magic_heal_that_rounds_to_nothing_floats_nothing() {
+    let (run, stamp) = devour(0.3);
+    let heals = run.lines_of("Devour Magic");
+    assert_eq!(heals.len(), 1, "the devour healed:\n{}", run.played.log);
+    assert_eq!(
+        (
+            heals[0].stamp.as_str(),
+            heals[0].to.as_str(),
+            heals[0].amount.as_str()
+        ),
+        (stamp.as_str(), FELHUNTER_ID, "0")
+    );
+    assert_eq!(run.numbers_at(&stamp, FELHUNTER_ID), Vec::<&str>::new());
     run.assert_heal_numbers_follow_the_rule();
 }
 
