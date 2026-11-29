@@ -40,6 +40,7 @@ use arenasim::states::{GameState, StatesPlugin};
 const PLACEMENTS: [&str; 21] = [
     "place_shield_cards",
     "place_vengeance_hands",
+    "place_shadow_hands",
     "place_divine_protection_globes",
     "place_shadow_dance",
     "place_vampiric_embrace_implosions",
