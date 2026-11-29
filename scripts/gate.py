@@ -1,0 +1,1347 @@
+#!/usr/bin/env python3
+"""Run the mechanical gates once per tree, and record the result.
+
+The same commands on the same tree give the same answer, so a reviewer gains
+nothing by re-running them. This tool runs them once, records the outcome
+under the tree's hash, and lets anyone after that check the record instead:
+
+    scripts/gate.py run                   # the gates, resumable
+    scripts/gate.py run --byte-identity   # ... plus a headless byte-identity check
+    scripts/gate.py verify [--require byte-identity]
+    scripts/gate.py show [TREE]
+
+**The record is keyed by the TREE** (`git rev-parse HEAD^{tree}`), never the
+commit: a merge, a rebase or an empty commit whose tree equals one already
+gated reuses its record. It names each step's command, status, duration,
+summary and full log; the toolchain (`rustc -V`) and the `Cargo.lock` hash each
+step ran under; for byte-identity, the base SHA and the counts that make the
+result non-vacuous; and when it was written. A record is never written from a
+dirty working tree, and a step whose tree changed under it is discarded.
+
+**Where records live.** `<main checkout>/.gate-records/<tree>.json`
+(gitignored), found from any worktree by reading git's own files, as the
+Dispatch board finds its database. `GATE_RECORDS_DIR` overrides it. Full
+command output goes to `<store>/logs/<tree>/`; the terminal gets one line per
+step, and a failure prints only its failing test names and a capped tail.
+
+**The steps**, in order: `cargo fmt --check`; `cargo build --release
+--locked`; `cargo clippy --all-targets -- -D warnings` (the two Lint commands,
+exactly as `.github/workflows/lint.yaml` runs them); `cargo test --no-run`
+(every test target compiled once); then the whole default `cargo test`, split
+by target: the lib and bin unit tests, the doc tests, and every integration
+target, in chunks sized from the durations earlier records measured.
+
+**Resumable.** A step already green for this tree, under this toolchain and
+lock, is skipped unless `--force`. A run stops before a step it expects to
+overrun its time budget (`--budget`, 540 s by default so one call fits a
+600 s tool limit), kills one that does, and exits 3: run it again and it
+carries on. Integration targets are recorded one by one, so a cut chunk keeps
+the targets it finished.
+
+**Byte-identity** (`--byte-identity`) builds the base (`--base`, default the
+merge-base of HEAD and `origin/main`, recorded explicitly) in a cached
+detached worktree under the store, never in the caller's tree, and caches its
+binary by SHA with the base's `assets/` beside it. It runs the same batch
+JSONL on both binaries and diffs the CSVs, then diffs `--logs N` full
+`--headless` logs and traces. It reports what makes the claim non-vacuous
+(decisive matches, distinct durations, deaths, crit lines, and any
+`--count NAME=REGEX`), and fails when one of them is zero: CLAUDE.md, *What a
+byte-identity result proves*. The default preset fields every class on three
+maps under both AI profiles; `--batch FILE` adds a card's own configs, each
+with a `random_seed`.
+
+Exit status: 0 green; 1 red (a gate failed, or verify found no green
+record); 2 refused (a dirty tree, bad arguments); 3 incomplete (run again).
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import fcntl
+import hashlib
+import json
+import os
+import queue
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime, timezone
+
+SCHEMA = 1
+SCRIPT_REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+EXIT_GREEN = 0
+EXIT_RED = 1
+EXIT_REFUSED = 2
+EXIT_INCOMPLETE = 3
+
+DEFAULT_BUDGET = 540.0
+CHUNK_SECS = 200.0  # what one integration chunk aims to take
+CHUNK_MAX_TARGETS = 60
+DEFAULT_TARGET_SECS = 3.0  # a target no record has timed yet
+TAIL_LINES = 15
+NAMES_CAP = 10
+DIFFS_CAP = 8
+BASE_BINS_KEPT = 4
+
+# The fixed steps. Integration targets follow test:doc, one `test:<name>`
+# record entry each.
+FIXED_STEPS = [
+    ("fmt", ["cargo", "fmt", "--check"]),
+    ("build", ["cargo", "build", "--release", "--locked"]),
+    ("clippy", ["cargo", "clippy", "--all-targets", "--", "-D", "warnings"]),
+    ("test-build", ["cargo", "test", "--locked", "--no-run"]),
+    ("test:lib+bins", ["cargo", "test", "--locked", "--no-fail-fast", "--lib", "--bins"]),
+    ("test:doc", ["cargo", "test", "--locked", "--doc"]),
+]
+# test-build only compiles for the chunks after it; a tree is green on the rest.
+REQUIRED_FIXED = ["fmt", "build", "clippy", "test:lib+bins", "test:doc"]
+
+# What the default byte-identity preset fields: every class, on each map,
+# under each profile.
+PRESET_MAPS = ["BasicArena", "TwinPillars", "PillaredArena"]
+PRESET_PROFILES = ["Legacy", "TeamPlan"]
+PRESET_COMPS = [
+    (["Warrior", "Priest"], ["Mage", "Rogue"]),
+    (["Warlock", "Paladin"], ["Hunter", "Shaman"]),
+    (["Druid", "Rogue"], ["Warrior", "Mage"]),
+    (["Warrior", "Mage", "Priest"], ["Rogue", "Warlock", "Druid"]),
+]
+PRESET_SEED_BASE = 9001
+PRESET_CLASSES = sorted({c for a, b in PRESET_COMPS for c in a + b})
+
+# The log lines byte-identity counts by default (the match report's own words).
+DEATH_RE = re.compile(r"\[DEATH\]")
+CRIT_RE = re.compile(r"\bCRIT(?:S|ICALLY)\b")
+
+RUNNING_RE = re.compile(r"^\s*Running (\S+)")
+RERUN_RE = re.compile(r"to rerun pass `--test ([^`]+)`")
+FAILED_TEST_RE = re.compile(r"^test (\S+) \.\.\. FAILED")
+COMPILE_ERROR_RE = re.compile(r"^error(\[E\d+\])?:")
+
+
+# ---------------------------------------------------------------------------
+# running commands (injected: the fixture suite replaces it)
+# ---------------------------------------------------------------------------
+
+
+class Outcome:
+    """What one streamed command did."""
+
+    def __init__(self, rc, timed_out, lines, duration):
+        self.rc = rc
+        self.timed_out = timed_out
+        self.lines = lines  # [(seconds since start, line)]
+        self.duration = duration
+
+    @property
+    def ok(self):
+        return self.rc == 0 and not self.timed_out
+
+
+class Runner:
+    """Every process the tool starts goes through here."""
+
+    def capture(self, cmd, cwd, env=None):
+        """Run to completion; return (rc, stdout, stderr) as text."""
+        try:
+            p = subprocess.run(
+                cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            )
+        except OSError as exc:
+            return 127, "", str(exc)
+        return (
+            p.returncode,
+            p.stdout.decode("utf-8", "replace"),
+            p.stderr.decode("utf-8", "replace"),
+        )
+
+    def stream(self, cmd, cwd, log_path, timeout=None, env=None):
+        """Run with stdout+stderr appended to `log_path`, line-timed.
+
+        On `timeout` the whole process group is killed (cargo and the test
+        binaries under it), and the outcome says so.
+        """
+        start = time.monotonic()
+        lines = []
+        with open(log_path, "a", encoding="utf-8", errors="replace") as log:
+            log.write("$ (cd %s && %s)\n" % (cwd, " ".join(shlex.quote(c) for c in cmd)))
+            log.flush()
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=cwd,
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                log.write("could not start: %s\n" % exc)
+                return Outcome(127, False, [(0.0, str(exc))], 0.0)
+            q = queue.Queue()
+
+            def pump():
+                for raw in iter(proc.stdout.readline, b""):
+                    q.put(raw)
+                q.put(None)
+
+            reader = threading.Thread(target=pump, daemon=True)
+            reader.start()
+            deadline = None if timeout is None else start + timeout
+            timed_out = False
+            while True:
+                wait = 1.0 if deadline is None else max(0.05, min(1.0, deadline - time.monotonic()))
+                try:
+                    item = q.get(timeout=wait)
+                except queue.Empty:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        timed_out = True
+                        break
+                    continue
+                if item is None:
+                    break
+                line = item.decode("utf-8", "replace").rstrip("\n")
+                lines.append((time.monotonic() - start, line))
+                log.write(line + "\n")
+            if timed_out:
+                for sig in (signal.SIGTERM, signal.SIGKILL):
+                    try:
+                        os.killpg(proc.pid, sig)
+                    except OSError:
+                        break
+                    try:
+                        proc.wait(timeout=10)
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+                log.write("[gate] killed after %.0fs (time budget)\n" % (timeout or 0))
+            rc = proc.wait()
+            reader.join(timeout=5)
+        return Outcome(rc, timed_out, lines, time.monotonic() - start)
+
+
+class GateError(Exception):
+    """A refusal: printed as one line, exit 2."""
+
+
+# ---------------------------------------------------------------------------
+# git and the store
+# ---------------------------------------------------------------------------
+
+
+class Repo:
+    def __init__(self, path, runner):
+        self.path = os.path.abspath(path)
+        self.runner = runner
+
+    def git(self, *args, check=True):
+        rc, out, err = self.runner.capture(["git", "-C", self.path] + list(args), cwd=self.path)
+        if check and rc != 0:
+            raise GateError("git %s failed: %s" % (" ".join(args), (err or out).strip()))
+        return out.strip() if rc == 0 else None
+
+    def tree_of(self, rev="HEAD"):
+        return self.git("rev-parse", "--verify", "%s^{tree}" % rev)
+
+    def commit_of(self, rev):
+        return self.git("rev-parse", "--verify", "%s^{commit}" % rev)
+
+    def dirty_lines(self):
+        # Untracked files count: a new tests/*.rs is compiled whether or not
+        # git knows it. Ignored files (target/, match_logs/) do not.
+        rc, out, err = self.runner.capture(
+            ["git", "-C", self.path, "status", "--porcelain", "--untracked-files=normal"],
+            cwd=self.path,
+        )
+        if rc != 0:
+            raise GateError("git status failed: %s" % err.strip())
+        return [ln for ln in out.splitlines() if ln.strip()]
+
+    def branch(self):
+        rc, out, _ = self.runner.capture(
+            ["git", "-C", self.path, "symbolic-ref", "-q", "--short", "HEAD"], cwd=self.path
+        )
+        return out.strip() if rc == 0 and out.strip() else "detached"
+
+    def blob_sha256(self, tree, path):
+        rc, out, _ = self.runner.capture(
+            ["git", "-C", self.path, "cat-file", "blob", "%s:%s" % (tree, path)], cwd=self.path
+        )
+        if rc != 0:
+            return None
+        return hashlib.sha256(out.encode("utf-8")).hexdigest()
+
+
+def main_checkout(repo_path):
+    """The main checkout's root from any worktree of it (git's own files)."""
+    dot_git = os.path.join(repo_path, ".git")
+    if not os.path.exists(dot_git) or os.path.isdir(dot_git):
+        return repo_path
+    with open(dot_git, encoding="utf-8") as f:
+        m = re.search(r"^gitdir:\s*(.+)$", f.read(), re.M)
+    if not m:
+        return repo_path
+    gitdir = os.path.normpath(os.path.join(repo_path, m.group(1).strip()))
+    commondir = os.path.join(gitdir, "commondir")
+    if os.path.exists(commondir):
+        with open(commondir, encoding="utf-8") as f:
+            common = os.path.normpath(os.path.join(gitdir, f.read().strip()))
+    else:
+        common = os.path.normpath(os.path.join(gitdir, "..", ".."))
+    return os.path.dirname(common)
+
+
+def store_dir(repo_path):
+    env = os.environ.get("GATE_RECORDS_DIR")
+    if env:
+        return os.path.abspath(env)
+    return os.path.join(main_checkout(repo_path), ".gate-records")
+
+
+def now_iso():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 16), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+class Store:
+    def __init__(self, path):
+        self.path = path
+        os.makedirs(os.path.join(path, "locks"), exist_ok=True)
+
+    def record_path(self, tree):
+        return os.path.join(self.path, "%s.json" % tree)
+
+    def log_dir(self, tree):
+        d = os.path.join(self.path, "logs", tree)
+        os.makedirs(d, exist_ok=True)
+        return d
+
+    def load(self, tree):
+        p = self.record_path(tree)
+        if not os.path.exists(p):
+            return None
+        with open(p, encoding="utf-8") as f:
+            return json.load(f)
+
+    def update(self, tree, mutate):
+        """Read-modify-write the record under a per-tree lock, atomically.
+
+        Re-reading under the lock means two runs on one tree merge their
+        steps rather than the later one clobbering the earlier.
+        """
+        lock = os.path.join(self.path, "locks", "%s.lock" % tree)
+        with open(lock, "a") as lf:
+            fcntl.flock(lf, fcntl.LOCK_EX)
+            try:
+                rec = self.load(tree) or new_record(tree)
+                mutate(rec)
+                rec["updated"] = now_iso()
+                tmp = self.record_path(tree) + ".tmp.%d" % os.getpid()
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(rec, f, indent=1, sort_keys=True)
+                    f.write("\n")
+                os.replace(tmp, self.record_path(tree))
+                return rec
+            finally:
+                fcntl.flock(lf, fcntl.LOCK_UN)
+
+    def all_records(self):
+        out = []
+        for name in os.listdir(self.path):
+            if name.endswith(".json") and len(name) > 10:
+                try:
+                    with open(os.path.join(self.path, name), encoding="utf-8") as f:
+                        out.append(json.load(f))
+                except (OSError, ValueError):
+                    continue
+        return out
+
+    def resolve(self, spec, repo):
+        """A full tree hash from a hash, a rev, or a unique record prefix."""
+        if re.fullmatch(r"[0-9a-f]{40}", spec or ""):
+            return spec
+        rc, out, _ = repo.runner.capture(
+            ["git", "-C", repo.path, "rev-parse", "--verify", "-q", "%s^{tree}" % spec],
+            cwd=repo.path,
+        )
+        if rc == 0 and out.strip():
+            return out.strip()
+        hits = [n[:-5] for n in os.listdir(self.path) if n.endswith(".json") and n.startswith(spec)]
+        if len(hits) == 1:
+            return hits[0]
+        raise GateError("no unique tree for %r (%d records match)" % (spec, len(hits)))
+
+
+def new_record(tree):
+    return {
+        "schema": SCHEMA,
+        "tree": tree,
+        "commits": [],
+        "created": now_iso(),
+        "steps": {},
+        "test_targets": [],
+        "byte_identity": {},
+    }
+
+
+def durations_history(store):
+    """step name -> the most recent duration any record measured for it."""
+    best = {}
+    for rec in store.all_records():
+        for name, st in rec.get("steps", {}).items():
+            if st.get("status") in ("pass", "fail") and st.get("duration") is not None:
+                when = st.get("finished", "")
+                if name not in best or when > best[name][0]:
+                    best[name] = (when, float(st["duration"]))
+    return {k: v[1] for k, v in best.items()}
+
+
+# ---------------------------------------------------------------------------
+# the environment a step ran under
+# ---------------------------------------------------------------------------
+
+
+def toolchain(runner, cwd):
+    rc, out, err = runner.capture(["rustc", "-V"], cwd=cwd)
+    if rc != 0:
+        raise GateError("rustc -V failed: %s" % (err or out).strip())
+    return out.strip()
+
+
+def lock_hash(repo_path):
+    p = os.path.join(repo_path, "Cargo.lock")
+    return file_sha256(p) if os.path.exists(p) else None
+
+
+def step_current(st, tc, lock):
+    """Is this recorded step green under the toolchain and lock in force now?"""
+    return (
+        st is not None
+        and st.get("status") == "pass"
+        and st.get("toolchain") == tc
+        and st.get("lock") == lock
+    )
+
+
+def cargo_metadata(runner, repo_path):
+    rc, out, err = runner.capture(
+        ["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"], cwd=repo_path
+    )
+    if rc != 0:
+        raise GateError("cargo metadata failed: %s" % (err or out).strip()[-400:])
+    meta = json.loads(out)
+    root = meta["workspace_root"]
+    targets = {}
+    for pkg in meta["packages"]:
+        for t in pkg["targets"]:
+            if t["kind"] != ["test"] or t.get("test") is False or t.get("required-features"):
+                continue
+            targets[t["name"]] = os.path.relpath(t["src_path"], root)
+    return meta["target_directory"], targets
+
+
+# ---------------------------------------------------------------------------
+# reading cargo's output
+# ---------------------------------------------------------------------------
+
+
+def failing_tests(lines):
+    names = []
+    for _, ln in lines:
+        m = FAILED_TEST_RE.match(ln)
+        if m and m.group(1) not in names:
+            names.append(m.group(1))
+    return names
+
+
+def capped(names, cap=NAMES_CAP):
+    if len(names) <= cap:
+        return ", ".join(names)
+    return "%s (+%d more)" % (", ".join(names[:cap]), len(names) - cap)
+
+
+def tail(lines, n=TAIL_LINES):
+    """The last `n` lines; or, when it failed to compile, its first `n` errors."""
+    errs = [ln for _, ln in lines if COMPILE_ERROR_RE.match(ln)]
+    if errs:
+        chosen = errs[:n]
+    else:
+        chosen = [ln for _, ln in lines if ln.strip()][-n:]
+    return [ln[:200] for ln in chosen]
+
+
+def parse_chunk(lines, outcome_rc, timed_out, src_to_name):
+    """Per-target results of one `cargo test --test a --test b ...` run.
+
+    Returns {name: (status, duration, failed test names)} for every target
+    whose result is KNOWN: a target is finished when the next one starts or
+    the run ends; it failed when cargo prints its `to rerun pass` line. The
+    target a cut run was inside is unknown, and absent.
+    """
+    results = {}
+    current = None
+    started = 0.0
+    failed = set()
+    fails = {}
+
+    def close(name, t_end):
+        status = "fail" if name in failed else "pass"
+        results[name] = (status, max(0.0, t_end - started), fails.get(name, []))
+
+    for t, ln in lines:
+        m = RUNNING_RE.match(ln)
+        if m and m.group(1) in src_to_name:
+            if current is not None:
+                close(current, t)
+            current = src_to_name[m.group(1)]
+            started = t
+            continue
+        r = RERUN_RE.search(ln)
+        if r:
+            failed.add(r.group(1))
+            continue
+        f = FAILED_TEST_RE.match(ln)
+        if f and current is not None:
+            fails.setdefault(current, []).append(f.group(1))
+    if current is not None and not timed_out:
+        end = lines[-1][0] if lines else started
+        close(current, end)
+    return results
+
+
+# ---------------------------------------------------------------------------
+# run
+# ---------------------------------------------------------------------------
+
+
+class Printer:
+    def __init__(self):
+        self.lines = 0
+
+    def __call__(self, text=""):
+        print(text)
+        sys.stdout.flush()
+        self.lines += 1
+
+
+def step_line(status, name, secs=None, detail=""):
+    s = "%-5s %-22s" % (status, name)
+    if secs is not None:
+        s += " %7.1fs" % secs
+    if detail:
+        s += "  " + detail
+    return s.rstrip()
+
+
+class RunContext:
+    def __init__(self, repo, store, runner, args, out):
+        self.repo = repo
+        self.store = store
+        self.runner = runner
+        self.args = args
+        self.out = out
+        self.started = time.monotonic()
+        self.budget = args.budget if args.budget and args.budget > 0 else None
+        self.history = durations_history(store)
+        self.ran_any = False
+
+    def remaining(self):
+        if self.budget is None:
+            return None
+        return self.budget - (time.monotonic() - self.started)
+
+    def fits(self, estimate):
+        """Start a step only when its estimate fits what is left of the budget.
+
+        The first step of a call always starts, so every call makes progress.
+        """
+        rem = self.remaining()
+        if rem is None or not self.ran_any:
+            return rem is None or rem > 0
+        return estimate is None or estimate <= rem
+
+    def check_tree(self):
+        """The tree must still be the one being recorded, and clean."""
+        now, dirty = self.repo.tree_of(), self.repo.dirty_lines()
+        if now != self.tree or dirty:
+            raise GateError(
+                "the tree changed during the run (now %s%s); nothing further recorded"
+                % (now[:12], ", dirty: %s" % capped([d.strip() for d in dirty], 3) if dirty else "")
+            )
+
+    def record_steps(self, entries):
+        def mutate(rec):
+            rec["steps"].update(entries)
+
+        self.store.update(self.tree, mutate)
+
+
+def cmd_run(args, runner):
+    out = Printer()
+    repo = Repo(args.repo, runner)
+    dirty = repo.dirty_lines()
+    if dirty:
+        raise GateError(
+            "refusing to record from a dirty working tree (%d change%s: %s); commit or "
+            "stash first" % (len(dirty), "" if len(dirty) == 1 else "s", capped([d.strip() for d in dirty], 5))
+        )
+    store = Store(store_dir(repo.path))
+    ctx = RunContext(repo, store, runner, args, out)
+    ctx.tree = repo.tree_of()
+    head = repo.commit_of("HEAD")
+    tc = toolchain(runner, repo.path)
+    lock = lock_hash(repo.path)
+    ctx.tc, ctx.lock = tc, lock
+    target_dir, src_targets = cargo_metadata(runner, repo.path)
+    names = sorted(src_targets)
+    src_to_name = {v: k for k, v in src_targets.items()}
+    logs = store.log_dir(ctx.tree)
+
+    def init(rec):
+        if head not in rec["commits"]:
+            rec["commits"].append(head)
+        rec["test_targets"] = names
+
+    rec = store.update(ctx.tree, init)
+    out(
+        "gate: tree %s (%s @ %s), %s, %d test targets"
+        % (ctx.tree[:12], repo.branch(), head[:8], tc, len(names))
+    )
+
+    steps = rec["steps"]
+    failed = []
+    incomplete = False
+    skipped = 0
+    blocked = set()  # steps a failed prerequisite makes pointless
+
+    def green(name):
+        return not args.force and step_current(steps.get(name), tc, lock)
+
+    # --- the fixed steps ---------------------------------------------------
+    for name, cmd in FIXED_STEPS:
+        if green(name):
+            skipped += 1
+            continue
+        if name.startswith("test:") and "test-build" in blocked:
+            failed.append(name)
+            out(step_line("FAIL", name, detail="not run: test-build failed"))
+            continue
+        if not ctx.fits(ctx.history.get(name)):
+            incomplete = True
+            break
+        log_path = os.path.join(logs, "%s.log" % name.replace(":", "_").replace("+", "_"))
+        res = runner.stream(cmd, repo.path, log_path, timeout=ctx.remaining())
+        ctx.ran_any = True
+        ctx.check_tree()
+        if res.timed_out:
+            out(step_line("CUT", name, res.duration, "time budget ran out; run again to resume"))
+            incomplete = True
+            break
+        status = "pass" if res.rc == 0 else "fail"
+        names_failed = failing_tests(res.lines)
+        summary = "ok" if status == "pass" else (
+            "%d failed: %s" % (len(names_failed), capped(names_failed)) if names_failed
+            else "exit %d" % res.rc
+        )
+        ctx.record_steps({name: {
+            "command": " ".join(cmd), "status": status, "duration": round(res.duration, 2),
+            "summary": summary, "log": log_path, "finished": now_iso(),
+            "toolchain": tc, "lock": lock_hash(repo.path), "head": head,
+        }})
+        if status == "pass":
+            out(step_line("PASS", name, res.duration))
+        else:
+            failed.append(name)
+            if name == "test-build":
+                blocked.add("test-build")
+            out(step_line("FAIL", name, res.duration, summary))
+            for ln in tail(res.lines):
+                out("      | " + ln)
+            out("      log: %s" % log_path)
+
+    # --- integration targets, chunked --------------------------------------
+    if not incomplete:
+        rec = store.load(ctx.tree)
+        steps = rec["steps"]
+        todo = [n for n in names if not green("test:" + n)]
+        skipped += len(names) - len(todo)
+        if todo and "test-build" in blocked:
+            failed.extend("test:" + n for n in todo)
+            out(step_line("FAIL", "tests", detail="%d targets not run: test-build failed" % len(todo)))
+            todo = []
+        chunk_no = 0
+        while todo:
+            chunk, est = [], 0.0
+            for n in todo:
+                e = ctx.history.get("test:" + n, DEFAULT_TARGET_SECS)
+                if chunk and (est + e > CHUNK_SECS or len(chunk) >= CHUNK_MAX_TARGETS):
+                    break
+                chunk.append(n)
+                est += e
+            if not ctx.fits(est):
+                incomplete = True
+                break
+            chunk_no += 1
+            cmd = ["cargo", "test", "--locked", "--no-fail-fast"]
+            for n in chunk:
+                cmd += ["--test", n]
+            log_path = os.path.join(logs, "tests_%s.log" % chunk[0])
+            res = runner.stream(cmd, repo.path, log_path, timeout=ctx.remaining())
+            ctx.ran_any = True
+            ctx.check_tree()
+            results = parse_chunk(res.lines, res.rc, res.timed_out, src_to_name)
+            if not res.timed_out and res.rc != 0 and not results:
+                # cargo failed before running anything: every target fails.
+                results = {n: ("fail", 0.0, []) for n in chunk}
+            entries = {}
+            for n, (status, secs, tests) in results.items():
+                entries["test:" + n] = {
+                    "command": " ".join(cmd), "status": status, "duration": round(secs, 2),
+                    "summary": "ok" if status == "pass" else (
+                        "%d failed: %s" % (len(tests), capped(tests)) if tests else "failed"),
+                    "log": log_path, "finished": now_iso(),
+                    "toolchain": tc, "lock": lock_hash(repo.path), "head": head,
+                }
+            if entries:
+                ctx.record_steps(entries)
+            bad = sorted(n for n, r in results.items() if r[0] == "fail")
+            label = "tests %d targets" % len(chunk)
+            if bad:
+                failed.extend("test:" + n for n in bad)
+                out(step_line("FAIL", label, res.duration, "%d failed: %s" % (len(bad), capped(bad))))
+                for n in bad[:NAMES_CAP]:
+                    t = results[n][2]
+                    if t:
+                        out("      %s: %s" % (n, capped(t)))
+                if not any(results[n][2] for n in bad):
+                    for ln in tail(res.lines):
+                        out("      | " + ln)
+                out("      log: %s" % log_path)
+            elif res.timed_out:
+                out(step_line("CUT", label, res.duration,
+                              "%d finished; time budget ran out, run again to resume" % len(results)))
+            else:
+                out(step_line("PASS", label, res.duration, "%s .. %s" % (chunk[0], chunk[-1])))
+            # Finished targets are recorded either way. A cut chunk's
+            # unfinished ones stay to do for the next call; a chunk that ended
+            # without reporting some (cargo died) fails them.
+            done = set(results)
+            todo = [n for n in todo if n not in done]
+            unreported = [n for n in chunk if n not in done]
+            if res.timed_out:
+                incomplete = True
+                break
+            if unreported:
+                failed.extend("test:" + n for n in unreported)
+                todo = [n for n in todo if n not in unreported]
+                out("      %d targets did not report: %s" % (len(unreported), capped(unreported)))
+
+    # --- byte-identity -------------------------------------------------------
+    bi_status = None
+    if args.byte_identity and not incomplete:
+        if "build" in failed:
+            failed.append("byte-identity")
+            out(step_line("FAIL", "byte-identity", detail="not run: the release build failed"))
+        else:
+            bi_status = run_byte_identity(ctx, target_dir, head)
+            if bi_status == "incomplete":
+                incomplete = True
+            elif bi_status != "pass":
+                failed.append("byte-identity")
+
+    if skipped:
+        out("skip  %d step%s already green for this tree" % (skipped, "" if skipped == 1 else "s"))
+    rec_path = store.record_path(ctx.tree)
+    if failed:
+        out("RED   tree %s: %d failed (%s). Record: %s"
+            % (ctx.tree[:12], len(failed), capped(failed, 5), rec_path))
+        return EXIT_RED
+    if incomplete:
+        out("INCOMPLETE tree %s: time budget reached; run again to resume. Record: %s"
+            % (ctx.tree[:12], rec_path))
+        return EXIT_INCOMPLETE
+    out("GREEN tree %s. Record: %s" % (ctx.tree[:12], rec_path))
+    return EXIT_GREEN
+
+
+# ---------------------------------------------------------------------------
+# byte-identity
+# ---------------------------------------------------------------------------
+
+
+def default_preset(seeds):
+    configs = []
+    for profile in PRESET_PROFILES:
+        for map_name in PRESET_MAPS:
+            for ci, (t1, t2) in enumerate(PRESET_COMPS):
+                for s in range(seeds):
+                    seed = PRESET_SEED_BASE + 100 * ci + s
+                    configs.append({
+                        "team1": t1, "team2": t2, "map": map_name, "ai_profile": profile,
+                        "random_seed": seed,
+                        "label": "preset:%s:%s:%s-v-%s:%d" % (
+                            profile, map_name, "+".join(t1), "+".join(t2), seed),
+                    })
+    return configs
+
+
+def load_batch(path):
+    configs = []
+    with open(path, encoding="utf-8") as f:
+        for i, line in enumerate(f, 1):
+            if not line.strip():
+                continue
+            try:
+                cfg = json.loads(line)
+            except ValueError as exc:
+                raise GateError("%s line %d is not JSON: %s" % (path, i, exc))
+            if not isinstance(cfg.get("random_seed"), int):
+                # An unseeded match differs between the arms by construction.
+                raise GateError("%s line %d has no integer random_seed" % (path, i))
+            cfg.setdefault("label", "%s:%d" % (os.path.basename(path), i))
+            configs.append(cfg)
+    return configs
+
+
+def parse_counts(specs):
+    counts = {}
+    for spec in specs or []:
+        if "=" not in spec:
+            raise GateError("--count wants NAME=REGEX, got %r" % spec)
+        name, rx = spec.split("=", 1)
+        try:
+            counts[name] = re.compile(rx)
+        except re.error as exc:
+            raise GateError("--count %s: bad regex: %s" % (name, exc))
+    return counts
+
+
+def resolve_base(repo, base):
+    if base:
+        return repo.commit_of(base), "--base %s" % base
+    try:
+        main = repo.commit_of("origin/main")
+    except GateError:
+        raise GateError("no origin/main to take a base from; pass --base <sha>")
+    mb = repo.git("merge-base", "HEAD", main)
+    src = "origin/main" if mb == main else "merge-base of HEAD and origin/main"
+    return mb, src
+
+
+def ensure_base_binary(ctx, base, timeout):
+    """The base's release binary, cached by SHA with its assets beside it.
+
+    Built in ONE cached detached worktree under the store (incremental from
+    whatever base it last built), never in the caller's tree. Returns the
+    binary path, or None if the budget ran out (run again: cargo keeps its
+    progress).
+    """
+    store, runner, repo = ctx.store, ctx.runner, ctx.repo
+    bin_dir = os.path.join(store.path, "base-bin", base)
+    binary = os.path.join(bin_dir, "arenasim")
+    if os.path.exists(binary) and os.path.isfile(os.path.join(bin_dir, "assets", "config", "abilities.ron")):
+        os.utime(bin_dir)
+        return binary, False
+    tree = os.path.join(store.path, "base-tree")
+    if os.path.isdir(tree):
+        repo.runner.capture(["git", "-C", tree, "checkout", "-q", "--detach", "--force", base], cwd=tree)
+    else:
+        repo.git("worktree", "prune")
+        repo.git("worktree", "add", "-q", "--detach", tree, base)
+    rc, out, _ = runner.capture(["git", "-C", tree, "rev-parse", "HEAD"], cwd=tree)
+    if out.strip() != base:
+        raise GateError("could not check the base worktree out at %s" % base[:12])
+    env = dict(os.environ)
+    env["CARGO_TARGET_DIR"] = os.path.join(tree, "target")
+    log_path = os.path.join(store.log_dir(ctx.tree), "base-build-%s.log" % base[:12])
+    res = runner.stream(["cargo", "build", "--release", "--locked"], tree, log_path, timeout=timeout, env=env)
+    if res.timed_out:
+        return None, True
+    if res.rc != 0:
+        raise GateError("the base build failed (%s): see %s" % (base[:12], log_path))
+    built = os.path.join(tree, "target", "release", "arenasim")
+    tmp = bin_dir + ".tmp.%d" % os.getpid()
+    shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(tmp)
+    shutil.copy2(built, os.path.join(tmp, "arenasim"))
+    # Beside the executable is the first place the binary looks for assets.
+    shutil.copytree(os.path.join(tree, "assets"), os.path.join(tmp, "assets"))
+    shutil.rmtree(bin_dir, ignore_errors=True)
+    os.replace(tmp, bin_dir)
+    prune_base_bins(store, keep=base)
+    return binary, True
+
+
+def prune_base_bins(store, keep):
+    root = os.path.join(store.path, "base-bin")
+    dirs = [d for d in os.listdir(root) if re.fullmatch(r"[0-9a-f]{40}", d)]
+    dirs.sort(key=lambda d: os.path.getmtime(os.path.join(root, d)), reverse=True)
+    for d in dirs[BASE_BINS_KEPT:]:
+        if d != keep:
+            shutil.rmtree(os.path.join(root, d), ignore_errors=True)
+
+
+def default_jobs():
+    cores = os.cpu_count() or 4
+    try:
+        load = os.getloadavg()[0]
+    except OSError:
+        load = 0.0
+    return max(1, min(8, int(cores - load)))
+
+
+def read_lines(path):
+    if not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return f.read().splitlines()
+
+
+def diff_pairs(pairs):
+    """Every (label, base path, tree path) pair compared line by line.
+
+    A file missing on either side is a difference. Returns the differences,
+    each {file, line, base, tree}.
+    """
+    diffs = []
+    for label, a, b in pairs:
+        la, lb = read_lines(a), read_lines(b)
+        if la is None or lb is None:
+            diffs.append({"file": label, "line": 0,
+                          "base": "missing" if la is None else "present",
+                          "tree": "missing" if lb is None else "present"})
+            continue
+        if la == lb:
+            continue
+        n = next((i for i, (x, y) in enumerate(zip(la, lb)) if x != y), min(len(la), len(lb)))
+        diffs.append({"file": label, "line": n + 1,
+                      "base": (la[n] if n < len(la) else "<end>")[:160],
+                      "tree": (lb[n] if n < len(lb) else "<end>")[:160]})
+    return diffs
+
+
+def csv_counts(path):
+    rows = read_lines(path) or []
+    body = [r.split(",") for r in rows[1:] if r.strip()]
+    winners = [r[4] for r in body if len(r) >= 7]
+    return {
+        "matches": len(body),
+        "decisive": sum(1 for w in winners if w in ("team1", "team2")),
+        "draws": sum(1 for w in winners if w == "draw"),
+        "errors": sum(1 for w in winners if w == "error"),
+        "distinct_durations": len({r[6] for r in body if len(r) >= 7}),
+    }
+
+
+def log_counts(paths, extra):
+    c = {"deaths": 0, "crit_lines": 0}
+    for name in extra:
+        c[name] = 0
+    for p in paths:
+        for ln in read_lines(p) or []:
+            if DEATH_RE.search(ln):
+                c["deaths"] += 1
+            if CRIT_RE.search(ln):
+                c["crit_lines"] += 1
+            for name, rx in extra.items():
+                if rx.search(ln):
+                    c[name] += 1
+    return c
+
+
+def run_byte_identity(ctx, target_dir, head):
+    args, runner, store, out = ctx.args, ctx.runner, ctx.store, ctx.out
+    base, base_src = resolve_base(ctx.repo, args.base)
+    base_tree = ctx.repo.tree_of(base)
+    if base_tree == ctx.tree:
+        raise GateError(
+            "byte-identity against %s is vacuous: its tree is this tree; pass --base" % base[:12])
+    extra = parse_counts(args.count)
+    if extra and args.logs <= 0:
+        raise GateError("--count is counted from the logs; pass --logs N > 0")
+    configs = [] if args.no_preset else default_preset(args.seeds)
+    batch_files = []
+    for path in args.batch or []:
+        cs = load_batch(path)
+        batch_files.append({"path": os.path.abspath(path), "matches": len(cs)})
+        configs.extend(cs)
+    if not configs:
+        raise GateError("no matches to compare (--no-preset and no --batch)")
+    payload = "".join(json.dumps(c, sort_keys=True) + "\n" for c in configs)
+    batch_sha = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    spec = {"base": base, "batch_sha256": batch_sha, "logs": args.logs,
+            "counts": {k: v.pattern for k, v in sorted(extra.items())}}
+    key = hashlib.sha256(json.dumps(spec, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    rec = store.load(ctx.tree) or {}
+    prior = rec.get("byte_identity", {}).get(key)
+    if not args.force and step_current(prior, ctx.tc, ctx.lock):
+        out(step_line("skip", "byte-identity", detail="green vs %s" % base[:8]))
+        return "pass"
+
+    started = time.monotonic()
+    work = os.path.join(store.log_dir(ctx.tree), "byte-identity-%s" % key)
+    shutil.rmtree(work, ignore_errors=True)
+    for sub in ("base", "tree", "cfg"):
+        os.makedirs(os.path.join(work, sub))
+    batch_path = os.path.join(work, "batch.jsonl")
+    with open(batch_path, "w", encoding="utf-8") as f:
+        f.write(payload)
+    log_path = os.path.join(work, "run.log")
+    jobs = args.jobs or default_jobs()
+
+    # The tree's binary: `build` is a no-op when it is current, and makes it
+    # current when target/ was last built from some other tree.
+    res = runner.stream(["cargo", "build", "--release", "--locked"], ctx.repo.path, log_path,
+                        timeout=ctx.remaining())
+    ctx.ran_any = True
+    ctx.check_tree()
+    if res.timed_out:
+        out(step_line("CUT", "byte-identity", res.duration, "building the tree; run again"))
+        return "incomplete"
+    if res.rc != 0:
+        out(step_line("FAIL", "byte-identity", res.duration, "the tree's release build failed"))
+        return "fail"
+    tree_bin = os.path.join(target_dir, "release", "arenasim")
+
+    picks = []
+    if args.logs > 0:
+        n = min(args.logs, len(configs))
+        picks = sorted({(i * len(configs)) // n for i in range(n)})
+    for i in picks:
+        with open(os.path.join(work, "cfg", "%03d.json" % i), "w", encoding="utf-8") as f:
+            json.dump(configs[i], f)
+
+    def arm(binary, side):
+        """Batch CSV plus the picked logs; returns an error string or None."""
+        d = os.path.join(work, side)
+        r = runner.stream([binary, "--batch", batch_path, "--out", os.path.join(d, "results.csv"),
+                           "--jobs", str(jobs), "--trace-mode", "off"], d, log_path,
+                          timeout=ctx.remaining())
+        if r.timed_out:
+            return "cut"
+        if r.rc != 0:
+            return "%s batch exited %d" % (side, r.rc)
+
+        def one(i):
+            rr = runner.stream([binary, "--headless", os.path.join(work, "cfg", "%03d.json" % i),
+                                "--output", os.path.join(d, "%03d.txt" % i), "--trace-mode", "on"],
+                               d, os.path.join(d, "%03d.run.log" % i), timeout=ctx.remaining())
+            return None if rr.ok else ("cut" if rr.timed_out else "%s log %d exited %d" % (side, i, rr.rc))
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
+            errs = [e for e in pool.map(one, picks) if e]
+        return errs[0] if errs else None
+
+    lock_path = os.path.join(store.path, "locks", "base-tree.lock")
+    with open(lock_path, "a") as lf:
+        # One base worktree serves every caller: hold it while it is checked
+        # out at OUR base, built, and run (an older base binary may read its
+        # assets from the worktree it was compiled in).
+        deadline = None if ctx.remaining() is None else time.monotonic() + ctx.remaining()
+        while True:
+            try:
+                fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if deadline is not None and time.monotonic() >= deadline:
+                    out(step_line("CUT", "byte-identity", None, "waited for the base cache lock; run again"))
+                    return "incomplete"
+                time.sleep(1.0)
+        try:
+            base_bin, built = ensure_base_binary(ctx, base, ctx.remaining())
+            if base_bin is None:
+                out(step_line("CUT", "byte-identity", time.monotonic() - started,
+                              "building base %s; run again to resume" % base[:8]))
+                return "incomplete"
+            err = arm(base_bin, "base")
+        finally:
+            fcntl.flock(lf, fcntl.LOCK_UN)
+    if err is None:
+        err = arm(tree_bin, "tree")
+    if err == "cut":
+        out(step_line("CUT", "byte-identity", time.monotonic() - started, "time budget ran out; run again"))
+        return "incomplete"
+
+    pairs = [("results.csv", os.path.join(work, "base", "results.csv"),
+              os.path.join(work, "tree", "results.csv"))]
+    for i in picks:
+        for suffix in (".txt", "_trace.jsonl"):
+            name = "%03d%s" % (i, suffix)
+            pairs.append((name, os.path.join(work, "base", name), os.path.join(work, "tree", name)))
+    diffs = [] if err else diff_pairs(pairs)
+    counts = csv_counts(os.path.join(work, "base", "results.csv"))
+    if picks:
+        counts.update(log_counts([os.path.join(work, "base", "%03d.txt" % i) for i in picks], extra))
+    vacuous = []
+    if counts["matches"] != len(configs):
+        vacuous.append("%d of %d matches reported" % (counts["matches"], len(configs)))
+    if counts["errors"]:
+        vacuous.append("%d matches errored" % counts["errors"])
+    if counts["decisive"] == 0:
+        vacuous.append("no decisive match")
+    if picks:
+        for name in ["deaths", "crit_lines"] + sorted(extra):
+            if counts[name] == 0:
+                vacuous.append("no %s in the logs" % name)
+    if err:
+        status = "fail"
+    elif diffs:
+        status = "fail"
+    elif vacuous:
+        status = "vacuous"
+    else:
+        status = "pass"
+    duration = time.monotonic() - started
+    entry = {
+        "status": "pass" if status == "pass" else "fail",
+        "verdict": status, "error": err,
+        "base": base, "base_tree": base_tree, "base_source": base_src,
+        "batch": {"preset": None if args.no_preset else {"seeds": args.seeds},
+                  "files": batch_files, "matches": len(configs), "sha256": batch_sha},
+        "logs": len(picks), "counts": counts,
+        "count_patterns": spec["counts"], "files_compared": len(pairs),
+        "diffs": diffs[:DIFFS_CAP], "diff_total": len(diffs),
+        "jobs": jobs, "work": work, "duration": round(duration, 2), "finished": now_iso(),
+        "toolchain": ctx.tc, "lock": ctx.lock, "head": head, "base_built": built,
+        "command": "gate.py run --byte-identity",
+    }
+    ctx.check_tree()
+
+    def mutate(r):
+        r.setdefault("byte_identity", {})[key] = entry
+
+    store.update(ctx.tree, mutate)
+    summary = bi_summary(entry)
+    if status == "pass":
+        out(step_line("PASS", "byte-identity", duration, summary))
+    else:
+        out(step_line("FAIL", "byte-identity", duration, summary))
+        if err:
+            out("      %s; see %s" % (err, log_path))
+        for d in diffs[:DIFFS_CAP]:
+            out("      %s line %d: base %r | tree %r" % (d["file"], d["line"], d["base"], d["tree"]))
+        if len(diffs) > DIFFS_CAP:
+            out("      (+%d more differing files)" % (len(diffs) - DIFFS_CAP))
+        for v in vacuous:
+            out("      vacuous: %s" % v)
+        out("      files: %s" % work)
+    return status
+
+
+def bi_summary(e):
+    c = e["counts"]
+    parts = ["vs %s (%s)" % (e["base"][:8], e["base_source"])]
+    if e.get("error"):
+        parts.append(e["error"])
+    elif e["diff_total"]:
+        parts.append("%d of %d files DIFFER" % (e["diff_total"], e["files_compared"]))
+    else:
+        parts.append("%d matches + %d logs identical" % (c["matches"], e["logs"]))
+    facts = ["%d decisive" % c["decisive"], "%d durations" % c["distinct_durations"]]
+    for k in sorted(c):
+        if k not in ("matches", "decisive", "draws", "errors", "distinct_durations"):
+            facts.append("%d %s" % (c[k], k.replace("_", " ")))
+    parts.append(", ".join(facts))
+    if e.get("verdict") == "vacuous":
+        parts.append("VACUOUS")
+    return "; ".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# verify and show
+# ---------------------------------------------------------------------------
+
+
+def evaluate(rec, tc, lock):
+    """(problems, number of green required steps) for a record, now."""
+    problems = []
+    steps = rec.get("steps", {})
+    required = REQUIRED_FIXED + ["test:" + n for n in rec.get("test_targets", [])]
+    if not rec.get("test_targets"):
+        problems.append("the record lists no test targets")
+    missing, failed, stale_tc, stale_lock = [], [], [], []
+    for name in required:
+        st = steps.get(name)
+        if st is None:
+            missing.append(name)
+        elif st.get("status") != "pass":
+            failed.append(name)
+        elif st.get("toolchain") != tc:
+            stale_tc.append(name)
+        elif st.get("lock") != lock:
+            stale_lock.append(name)
+    if failed:
+        problems.append("failed: %s" % capped(failed, 5))
+    if missing:
+        problems.append("not run: %s" % capped(missing, 5))
+    if stale_tc:
+        recorded = steps[stale_tc[0]].get("toolchain")
+        problems.append("toolchain mismatch: recorded %r, now %r (%d steps)" % (recorded, tc, len(stale_tc)))
+    if stale_lock:
+        problems.append("Cargo.lock mismatch: %d steps ran under a different lock" % len(stale_lock))
+    return problems, len(required)
+
+
+def cmd_verify(args, runner):
+    repo = Repo(args.repo, runner)
+    store = Store(store_dir(repo.path))
+    if args.tree and args.merged_with:
+        raise GateError("pass --tree or --merged-with, not both")
+    if args.tree:
+        tree = store.resolve(args.tree, repo)
+        what = "tree %s" % tree[:12]
+    elif args.merged_with:
+        rc, out, err = runner.capture(
+            ["git", "-C", repo.path, "merge-tree", "--write-tree", args.merged_with, "HEAD"], cwd=repo.path)
+        if rc != 0:
+            print("RED   HEAD does not merge cleanly with %s" % args.merged_with)
+            return EXIT_RED
+        tree = out.split()[0]
+        what = "tree %s (HEAD merged with %s)" % (tree[:12], args.merged_with)
+    else:
+        dirty = repo.dirty_lines()
+        if dirty:
+            print("RED   the working tree is dirty (%d changes); no record covers it" % len(dirty))
+            return EXIT_RED
+        tree = repo.tree_of()
+        what = "tree %s" % tree[:12]
+    tc = toolchain(runner, repo.path)
+    lock = repo.blob_sha256(tree, "Cargo.lock")
+    rec = store.load(tree)
+    if rec is None:
+        print("RED   %s: no gate record. Run scripts/gate.py run" % what)
+        return EXIT_RED
+    problems, n_required = evaluate(rec, tc, lock)
+    bi = rec.get("byte_identity", {})
+    chosen = None
+    if args.require and "byte-identity" in args.require:
+        want_base = repo.commit_of(args.base) if args.base else None
+        cands = [e for e in bi.values() if (want_base is None or e.get("base") == want_base)]
+        greens = [e for e in cands if step_current(e, tc, lock)]
+        if greens:
+            chosen = max(greens, key=lambda e: e.get("finished", ""))
+        elif cands:
+            last = max(cands, key=lambda e: e.get("finished", ""))
+            problems.append("byte-identity not green: %s" % bi_summary(last))
+        else:
+            problems.append("no byte-identity result%s" % (
+                " against %s" % want_base[:8] if want_base else ""))
+    if problems:
+        print("RED   %s:" % what)
+        for p in problems[:6]:
+            print("      " + p)
+        print("      record: %s" % store.record_path(tree))
+        return EXIT_RED
+    print("GREEN %s: %d steps green under %s, recorded %s"
+          % (what, n_required, tc, rec.get("updated", "?")))
+    if chosen is not None:
+        print("      byte-identity %s" % bi_summary(chosen))
+    return EXIT_GREEN
+
+
+def cmd_show(args, runner):
+    repo = Repo(args.repo, runner)
+    store = Store(store_dir(repo.path))
+    tree = store.resolve(args.tree, repo) if args.tree else repo.tree_of()
+    rec = store.load(tree)
+    if rec is None:
+        print("no gate record for tree %s" % tree[:12])
+        return EXIT_RED
+    if args.json:
+        print(json.dumps(rec, indent=1, sort_keys=True))
+        return EXIT_GREEN
+    print("tree %s  commits %s  updated %s" % (tree, ", ".join(c[:8] for c in rec["commits"]),
+                                               rec.get("updated")))
+    steps = rec.get("steps", {})
+    for name, _ in FIXED_STEPS:
+        st = steps.get(name)
+        if st is None:
+            print(step_line("-", name, detail="not run"))
+        else:
+            print(step_line(st["status"].upper(), name, st["duration"],
+                            "%s  [%s]" % (st["summary"], st["toolchain"])))
+    targets = rec.get("test_targets", [])
+    by = {"pass": [], "fail": [], "missing": []}
+    for n in targets:
+        st = steps.get("test:" + n)
+        by["missing" if st is None else ("pass" if st["status"] == "pass" else "fail")].append(n)
+    print("tests %d targets: %d pass, %d fail, %d not run"
+          % (len(targets), len(by["pass"]), len(by["fail"]), len(by["missing"])))
+    for n in by["fail"]:
+        print("      FAIL %s: %s" % (n, steps["test:" + n]["summary"]))
+    for key, e in sorted(rec.get("byte_identity", {}).items()):
+        print(step_line(e["verdict"].upper(), "byte-identity", e["duration"], bi_summary(e)))
+    print("record: %s" % store.record_path(tree))
+    print("logs:   %s" % os.path.join(store.path, "logs", tree))
+    return EXIT_GREEN
+
+
+# ---------------------------------------------------------------------------
+# entry point
+# ---------------------------------------------------------------------------
+
+
+def build_parser():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("-C", dest="repo", default=SCRIPT_REPO,
+                    help="the checkout to gate (default: the one this script lives in)")
+    sub = ap.add_subparsers(dest="cmd")
+    sub.required = True
+
+    r = sub.add_parser("run", help="run the gates and record them")
+    r.add_argument("--force", action="store_true", help="re-run steps already green")
+    r.add_argument("--budget", type=float, default=DEFAULT_BUDGET,
+                   help="seconds this call may spend (0: no limit). Default %(default)s")
+    r.add_argument("--byte-identity", action="store_true", help="also diff headless output against a base")
+    r.add_argument("--base", help="the base commit (default: merge-base of HEAD and origin/main)")
+    r.add_argument("--batch", action="append", metavar="JSONL",
+                   help="extra batch configs (each with random_seed); repeatable")
+    r.add_argument("--no-preset", action="store_true", help="drop the default preset")
+    r.add_argument("--seeds", type=int, default=2, help="seeds per preset cell (default %(default)s)")
+    r.add_argument("--logs", type=int, default=6, help="full logs+traces to diff (default %(default)s)")
+    r.add_argument("--count", action="append", metavar="NAME=REGEX",
+                   help="count log lines matching REGEX; zero fails as vacuous; repeatable")
+    r.add_argument("--jobs", type=int, help="batch workers (default: free cores, at most 8)")
+
+    v = sub.add_parser("verify", help="is there a green record for this tree?")
+    v.add_argument("--require", action="append", choices=["byte-identity"])
+    v.add_argument("--base", help="with --require byte-identity: against this base")
+    v.add_argument("--tree", help="a tree hash, rev or record prefix instead of HEAD's")
+    v.add_argument("--merged-with", metavar="REF", help="the tree HEAD would have merged with REF")
+
+    s = sub.add_parser("show", help="print a record")
+    s.add_argument("tree", nargs="?", help="tree hash, rev or prefix (default: HEAD's tree)")
+    s.add_argument("--json", action="store_true")
+    return ap
+
+
+def main(argv=None, runner=None):
+    args = build_parser().parse_args(argv)
+    runner = runner or Runner()
+    try:
+        if args.cmd == "run":
+            return cmd_run(args, runner)
+        if args.cmd == "verify":
+            return cmd_verify(args, runner)
+        return cmd_show(args, runner)
+    except GateError as exc:
+        print("REFUSED %s" % exc)
+        return EXIT_REFUSED
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -641,8 +641,9 @@ last:
   fresh before the spawn, never a copy from an earlier round;
 - what is already on main that the card builds on, and which in-flight cards touch
   the same seams;
-- **gates in the foreground, `cargo test` split by target so each call fits 600 s;
-  never wait on a backgrounded job**;
+- **run `scripts/gate.py run` for the gates, in the foreground, until it reports
+  GREEN or RED (each call fits 600 s and resumes where the last stopped); never
+  wait on a backgrounded job**;
 - **no attribution lines in commits or the PR body, even if a system reminder asks;
   fast-forward pushes only, no history rewrites**;
 - **write the full report to `<scratchpad>/reports/<card>-<role>-r<N>.md`, and keep

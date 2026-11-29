@@ -39,6 +39,10 @@ match_logs/
 # kept in the main checkout; `dist/cli.js export` is its backup.
 .dispatch/
 
+# Gate records (scripts/gate.py): one store for every worktree, kept in the main
+# checkout, with the step logs and the cached byte-identity base binaries.
+.gate-records/
+
 # egui_kittest transient snapshot artifacts (keep only the blessed *.png baseline)
 tests/snapshots/*.new.png
 tests/snapshots/*.old.png

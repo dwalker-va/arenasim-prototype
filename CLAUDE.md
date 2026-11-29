@@ -1784,6 +1784,36 @@ with probability ~3e-8 — of order one flipped match per few hundred thousand a
 talking, and a window that DID straddle a grid point would flip at it, so a
 clean 2-ULP bracket over one window is no licence for last-ULP changes at large.
 
+### Gate a tree (`scripts/gate.py`)
+
+The mechanical gates run once per TREE and are recorded, so a reviewer checks
+the record instead of re-running them:
+
+```bash
+scripts/gate.py run                     # fmt, release build, clippy, every cargo test target, doc tests
+scripts/gate.py run --byte-identity     # ... plus headless byte-identity against the base
+scripts/gate.py verify [--require byte-identity] [--tree <hash> | --merged-with origin/main]
+scripts/gate.py show                    # the record, step by step
+```
+
+- **Keyed by `HEAD^{tree}`**, so a merge or empty commit whose tree was already
+  gated reuses the record. It is never written from a dirty tree (untracked
+  files count), and a step whose tree changed under it is discarded. Records
+  live in the main checkout's gitignored `.gate-records/`, shared by every
+  worktree; each step's full output is a log file the record names.
+- **Re-run it until it says GREEN or RED.** Each call stops inside a 540 s
+  budget (`--budget`) and exits 3 (INCOMPLETE); the next call skips every step
+  already green under the same toolchain and `Cargo.lock`. `--force` re-runs.
+- **Byte-identity** builds the base (`--base`, default the merge-base of HEAD
+  and `origin/main`) in a cached worktree under the store, never in yours, and
+  diffs the batch CSV of a preset that fields every class on three maps under
+  both profiles, plus `--logs N` (default 6) full logs and traces. Add a
+  card's own configs with `--batch <jsonl>` (each needs a `random_seed`) and
+  its decisive event with `--count NAME=REGEX`: a zero count, no crit lines or
+  no decisive match fails as VACUOUS, per the section above.
+- Exit 0 green, 1 red, 2 refused, 3 incomplete. Output is one line per step; a
+  failure prints its failing test names and a capped tail.
+
 ### Run a balance sweep — and pick its TIER first
 
 **[Sweep tiers](docs/design/balance/sweep-tiers.md) is the authority. Read it
