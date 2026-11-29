@@ -646,18 +646,22 @@ def build_env(location, env=None, own=None):
              if (k in BUILD_ENV_VARS or k.startswith(BUILD_ENV_PREFIXES)) and k not in NOT_BUILD_ENV}
 
     one = cargo_config_in
-    location = os.path.abspath(location)
+    # cargo walks from its working directory, which is the PHYSICAL path:
+    # a checkout reached through a symlink is walked where it really is.
+    location = os.path.realpath(location)
     found = list(own) if own is not None else [c for c in [one(os.path.join(location, ".cargo"))] if c]
-    seen = {c["path"] for c in found}
     d = location
     while os.path.dirname(d) != d:
         d = os.path.dirname(d)
+        # Every `.cargo/` on the walk contributes its file, even one that is
+        # a symlink to a file already read: cargo reads it again.
         c = one(os.path.join(d, ".cargo"))
-        if c and c["path"] not in seen:
-            seen.add(c["path"])
+        if c:
             found.append(c)
+    # `$CARGO_HOME` is the one cargo does not read twice: skipped when it
+    # resolves to a config the walk already read.
     c = one(env.get("CARGO_HOME") or os.path.join(os.path.expanduser("~"), ".cargo"))
-    if c and c["path"] not in seen:
+    if c and c["path"] not in {f["path"] for f in found}:
         found.append(c)
     detail = {"vars": vars_, "configs": found}
     key = json.dumps({"vars": vars_, "configs": [c["sha256"] for c in found]}, sort_keys=True)
@@ -896,7 +900,7 @@ def cmd_run(args, runner):
     if not (args.tree or args.merged_with):
         # One run at a time per checkout: that is also what makes reaping its
         # orphaned cargo safe.
-        name = "run-%s" % hashlib.sha1(caller.path.encode("utf-8")).hexdigest()[:12]
+        name = "run-%s" % hashlib.sha1(os.path.realpath(caller.path).encode("utf-8")).hexdigest()[:12]
         lock = hold_lock(os.path.join(locks, name + ".lock"), deadline)
         if lock is None:
             print("INCOMPLETE another gate.py run holds this checkout (%s); run again" % caller.path)
@@ -1717,15 +1721,17 @@ def cmd_verify(args, runner):
     # one environment accepted is the CALLER's: this checkout's config chain,
     # every copy counted, and the keyed variables. For HEAD's own tree that is
     # exactly what an in-place run reads, from the disk. For a tree named by
-    # --tree / --merged-with, the checkout's own config is the TREE's, plus
-    # whatever this checkout's disk holds there that differs (an ignored
-    # file, another commit's copy): counted, it can only turn a match into a
-    # mismatch, so it fails closed.
+    # --tree / --merged-with, the checkout's own config is the TREE's; a
+    # different config on this checkout's disk in that slot (an ignored file,
+    # another commit's copy) is what cargo would read here instead, so verify
+    # refuses outright rather than guess.
     if args.tree or args.merged_with:
         own = tree_cargo_config(repo, tree)
-        disk = cargo_config_in(os.path.join(repo.path, ".cargo"))
+        disk = cargo_config_in(os.path.join(os.path.realpath(repo.path), ".cargo"))
         if disk and disk["sha256"] not in [c["sha256"] for c in own]:
-            own = own + [disk]
+            print("RED   %s: this checkout's own cargo config %s differs from the tree's; "
+                  "verify from a checkout of the tree, or run the gate" % (what, disk["path"]))
+            return EXIT_RED
         envfp, envdetail = build_env(repo.path, own=own)
     else:
         envfp, envdetail = build_env(repo.path)

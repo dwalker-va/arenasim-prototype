@@ -947,7 +947,7 @@ class StoreMustBeIgnored(GateCase):
         os.makedirs(os.path.join(self.store(), "locks"))
         import fcntl
         import hashlib
-        name = "run-%s.lock" % hashlib.sha1(os.path.abspath(self.repo).encode()).hexdigest()[:12]
+        name = "run-%s.lock" % hashlib.sha1(os.path.realpath(self.repo).encode()).hexdigest()[:12]
         lf = open(os.path.join(self.store(), "locks", name), "a")
         self.addCleanup(lf.close)
         fcntl.flock(lf, fcntl.LOCK_EX)
@@ -961,7 +961,7 @@ class InPlaceReap(GateCase):
     def test_an_in_place_runs_orphan_is_reaped(self):
         import hashlib
         orphan = live_process(self)
-        name = "run-%s.child" % hashlib.sha1(os.path.abspath(self.repo).encode()).hexdigest()[:12]
+        name = "run-%s.child" % hashlib.sha1(os.path.realpath(self.repo).encode()).hexdigest()[:12]
         os.makedirs(os.path.join(self.store(), "locks"))
         write_pidfile(os.path.join(self.store(), "locks", name), orphan.pid, start_time(orphan.pid))
         r = self.run_green()
@@ -1412,16 +1412,96 @@ class BuildEnvironment(GateCase):
     def test_an_ignored_config_on_the_callers_disk_counts(self):
         # cargo reads `.cargo/config` from the disk even when git ignores it,
         # so the in-place environment is read from the disk, not the tree;
-        # for a named tree it is added to the tree's own and fails closed.
+        # for a named tree, a different own config on the disk is refused.
         self.write(".gitignore", "target/\n.gate-records/\n.cargo/config\n")
         self.commit("ignore a local cargo config")
         self.run_green()
         self.write(".cargo/config", "[build]\nrustflags = ['-Dwarnings']\n")
         self.assertEqual(sh_git(self.repo, "status", "--porcelain"), "")  # not dirt
-        for argv in (["verify"], ["verify", "--tree", "HEAD"]):
-            r = self.gate(*argv)
+        r = self.gate("verify")
+        self.assertEqual(r.code, 1, r)
+        self.assertHas(r, "build environment mismatch")
+        r = self.gate("verify", "--tree", "HEAD")
+        self.assertEqual(r.code, 1, r)
+        self.assertHas(r, "own cargo config")
+        self.assertHas(r, "differs from the tree's")
+
+    def test_an_own_disk_config_cannot_line_up_with_a_parent_in_the_record(self):
+        # Tester r5 S3: the disk's own-slot config has the same bytes as a
+        # config the gate worktree read as a PARENT (one planted in the
+        # store). Appending it would line the lists up; it is refused.
+        wt = self.worktree_with_tracked_config()
+        self.write(".gitignore", "target/\n.gate-records/\n.claude/\n.cargo/config\n", repo=wt)
+        self.commit("ignore a local cargo config", repo=wt)
+        planted = "[build]\nincremental = false\n"
+        self.write(".cargo/config.toml", planted, repo=self.store())
+        self.run_green("--merged-with", "main", repo=wt)
+        self.write(".cargo/config", planted, repo=wt)
+        self.assertEqual(sh_git(wt, "status", "--porcelain"), "")
+        for argv in (["verify", "--merged-with", "main"], ["verify", "--tree", "HEAD"]):
+            r = self.gate(*argv, repo=wt)
+            self.assertEqual(r.code, 1, (argv, r))
+            self.assertHas(r, "differs from the tree's")
+
+    def test_an_own_disk_config_with_the_trees_bytes_is_the_same_slot(self):
+        # cargo reads `config` before `config.toml`; the same bytes are the same
+        # settings, so a named-tree verify stays GREEN.
+        wt = self.worktree_with_tracked_config()
+        self.write(".gitignore", "target/\n.gate-records/\n.claude/\n.cargo/config\n", repo=wt)
+        self.commit("ignore a local cargo config", repo=wt)
+        self.run_green("--merged-with", "main", repo=wt)
+        with open(os.path.join(wt, ".cargo", "config.toml")) as f:
+            tracked = f.read()
+        self.write(".cargo/config", tracked, repo=wt)
+        r = self.gate("verify", "--merged-with", "main", repo=wt)
+        self.assertEqual(r.code, 0, r)
+
+    def test_a_config_reached_through_a_symlink_counts_each_time(self):
+        # Tester r5 S1: a parent's .cargo/config.toml is a symlink to a
+        # grandparent's. cargo reads it in both places; the gate worktree
+        # (under .gate-records) reaches it once. RED in every form.
+        self.write(".gitignore", "target/\n.gate-records/\n.claude/\n")
+        self.commit("ignore .claude")
+        self.write(".cargo/config.toml", "[build]\nrustflags = ['--diagnostic-width=80']\n", repo=self.tmp)
+        os.makedirs(os.path.join(self.repo, ".claude", ".cargo"))
+        os.symlink(os.path.join(self.tmp, ".cargo", "config.toml"),
+                   os.path.join(self.repo, ".claude", ".cargo", "config.toml"))
+        wt = os.path.join(self.repo, ".claude", "worktrees", "card")
+        sh_git(self.repo, "worktree", "add", "-q", "-b", "card/s1", wt)
+        self.run_green("--merged-with", "main", repo=wt)
+        _, detail = gate.build_env(wt)
+        shas = [c["sha256"] for c in detail["configs"]]
+        self.assertEqual(len(shas), len(set(shas)) + 1)  # the same file, read twice
+        for argv in (["verify", "--merged-with", "main"], ["verify", "--tree", "HEAD"], ["verify"]):
+            r = self.gate(*argv, repo=wt)
             self.assertEqual(r.code, 1, (argv, r))
             self.assertHas(r, "build environment mismatch")
+
+    def test_a_symlinked_checkout_path_is_walked_where_it_really_is(self):
+        # Tester r5 S2: the card is physically elsewhere, under a probe
+        # config, and addressed through a symlink inside the main checkout.
+        self.write(".gitignore", "target/\n.gate-records/\n.claude/\n")
+        self.commit("ignore .claude")
+        elsewhere = os.path.join(self.tmp, "elsewhere")
+        self.write(".cargo/config.toml", "[build]\nrustflags = ['--cfg', 'gate_probe']\n", repo=elsewhere)
+        physical = os.path.join(elsewhere, "card")
+        sh_git(self.repo, "worktree", "add", "-q", "-b", "card/s2", physical)
+        link = os.path.join(self.repo, ".claude", "worktrees", "card")
+        os.makedirs(os.path.dirname(link))
+        os.symlink(physical, link)
+        self.run_green("--merged-with", "main", repo=link)
+        for argv in (["verify", "--merged-with", "main"], ["verify", "--tree", "HEAD"], ["verify"]):
+            r = self.gate(*argv, repo=link)
+            self.assertEqual(r.code, 1, (argv, r))
+            self.assertHas(r, os.path.realpath(os.path.join(elsewhere, ".cargo", "config.toml")))
+
+    def test_a_cargo_home_that_is_an_ancestors_cargo_dir_is_read_once(self):
+        where = os.path.join(self.tmp, "x", "y")
+        self.write(".cargo/config.toml", "[build]\njobs = 1\n", repo=os.path.join(self.tmp, "x"))
+        os.makedirs(where)
+        env = {"CARGO_HOME": os.path.join(self.tmp, "x", ".cargo")}
+        _, detail = gate.build_env(where, env)
+        self.assertEqual(len(detail["configs"]), 1)
 
     def bi_world(self):
         base = sh_git(self.repo, "rev-parse", "HEAD")

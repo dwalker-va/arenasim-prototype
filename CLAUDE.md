@@ -1833,7 +1833,11 @@ scripts/gate.py show [--step test:registration_audit]   # the record, or one ste
   was made in:** `verify` compares the caller's own environment, so records
   cross between worktrees under the main checkout and anywhere else (the main
   checkout itself, an outside `GATE_RECORDS_DIR`) `verify` is RED and the
-  caller runs the gate. It names what differs.
+  caller runs the gate. It names what differs. **Trust boundary:** the record
+  covers the tree, the toolchain, the lock and the keyed variables; config
+  discovery is matched to cargo for plain directories and symlinks; it does
+  not defend against configs planted in the record store or other deliberate
+  tampering.
 - **Byte-identity** builds the base (`--base`; by default the `--merged-with`
   ref itself, else the merge-base of HEAD and `origin/main`) in a cached
   worktree under the store, never in yours, and
