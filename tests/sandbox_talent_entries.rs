@@ -23,10 +23,11 @@ use bevy::prelude::*;
 use bevy::state::app::StatesPlugin as BevyStatesPlugin;
 use bevy::time::TimeUpdateStrategy;
 
-use arenasim::combat::log::CombatLog;
+use arenasim::combat::log::{CombatLog, StructuredEventData};
 use arenasim::combat::CombatPlugin;
 use arenasim::states::animation_sandbox::playback::{
-    entries_for_class, entry_duration, SandboxEntry, SandboxPlayback, LOOP_TAIL_SECS,
+    entries_for_class, entry_duration, entry_targets_dummy, SandboxEntry, SandboxPlayback,
+    LOOP_TAIL_SECS,
 };
 use arenasim::states::animation_sandbox::{staged_build, SandboxConfig, SandboxStage, StagedBuild};
 use arenasim::states::match_config::{CharacterClass, MatchConfig};
@@ -36,6 +37,7 @@ use arenasim::states::play_match::components::{ActiveAuras, Combatant};
 use arenasim::states::play_match::equipment::EquipmentPlugin;
 use arenasim::states::play_match::talent_choices::{ChoiceRule, SlotChoices};
 use arenasim::states::play_match::talents::{Build, TalentDefinitions, TalentEffect};
+use arenasim::states::play_match::utils::combatant_id;
 use arenasim::states::play_match::{AbilityConfigPlugin, MapConfigPlugin, MovementConfigPlugin};
 use arenasim::states::{GameState, StatesPlugin};
 
@@ -222,22 +224,20 @@ fn boot_app() -> App {
     app
 }
 
-/// Whether an aura `ability` applied is on the caster or the dummy.
-fn aura_on_stage(app: &App, name: &str) -> bool {
-    let stage = app.world().resource::<SandboxStage>();
-    stage
-        .caster
-        .into_iter()
-        .chain(stage.dummy)
-        .filter_map(|unit| app.world().get::<ActiveAuras>(unit))
-        .any(|active| active.auras.iter().any(|a| a.ability_name == name))
+/// Whether an aura `ability` applied is on `unit`.
+fn aura_on(app: &App, unit: Option<Entity>, name: &str) -> bool {
+    unit.and_then(|unit| app.world().get::<ActiveAuras>(unit))
+        .is_some_and(|active| active.auras.iter().any(|a| a.ability_name == name))
 }
 
 /// Plays every talent entry of `class` start to finish through the real
-/// schedule. Each must land: the combat log names it, its cooldown starts,
-/// or an aura it applied shows on a staged unit during the pass. Panics
-/// (the AS-509 symptom) if a cast is not in the caster's book.
-fn play_every_talent_entry(class: CharacterClass) {
+/// schedule. Each must land: one aimed at the dummy (`entry_targets_dummy`)
+/// on the dummy, its damage logged against it or its aura on it; any other
+/// with the combat log naming it, its cooldown started, or an aura it
+/// applied on a staged unit during the pass. Panics (the AS-509 symptom) if
+/// a cast is not in the caster's book. Returns how many entries were aimed
+/// at the dummy.
+fn play_every_talent_entry(class: CharacterClass) -> usize {
     let mut app = boot_app();
     app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
         16,
@@ -255,6 +255,7 @@ fn play_every_talent_entry(class: CharacterClass) {
     }
     let abilities = app.world().resource::<AbilityDefinitions>().clone();
     let mut played = BTreeSet::new();
+    let mut aimed_at_dummy = 0;
     for listing in entries_for_class(class, &abilities) {
         let SandboxEntry::Ability(ability) = listing.entry else {
             continue;
@@ -289,32 +290,59 @@ fn play_every_talent_entry(class: CharacterClass) {
         let pass = entry_duration(playback, &abilities) + LOOP_TAIL_SECS;
 
         // Play the whole pass out.
-        let name = abilities.get(&ability).unwrap().name.clone();
+        let config = abilities.get(&ability).unwrap();
+        let name = config.name.clone();
+        let dummy = app.world().resource::<SandboxStage>().dummy;
         let frames = (pass / 0.016).ceil() as usize + 4;
-        let mut aura_seen = false;
+        let (mut aura_on_caster, mut aura_on_dummy) = (false, false);
         for _ in 0..frames {
             app.update();
-            aura_seen |= aura_on_stage(&app, &name);
+            aura_on_caster |= aura_on(&app, Some(caster), &name);
+            aura_on_dummy |= aura_on(&app, dummy, &name);
         }
         assert!(
             !app.world().resource::<SandboxPlayback>().playing,
             "{}: the pass did not end",
             listing.label
         );
-        let logged = app.world().resource::<CombatLog>().entries[log_start..]
-            .iter()
-            .any(|e| e.message.contains(name.as_str()));
-        let on_cooldown = app
-            .world()
-            .get::<Combatant>(caster)
-            .unwrap()
-            .ability_cooldowns
-            .contains_key(&ability);
-        assert!(
-            logged || on_cooldown || aura_seen,
-            "{}: the pass ended with no trace of the cast landing",
-            listing.label
-        );
+        let log = &app.world().resource::<CombatLog>().entries[log_start..];
+        if entry_targets_dummy(config) {
+            // An entry aimed at the dummy lands on the dummy: its damage (a
+            // channel's under its "(tick)" row) is logged against it, or its
+            // aura shows on it.
+            let tick_row = format!("{name} (tick)");
+            let unit = app
+                .world()
+                .get::<Combatant>(dummy.expect("a dummy is staged"))
+                .unwrap();
+            let dummy_id = combatant_id(unit.team, unit.slot, unit.class);
+            let hit_dummy = log.iter().any(|e| {
+                matches!(
+                    &e.structured_data,
+                    Some(StructuredEventData::Damage { target, ability: a, .. })
+                        if *target == dummy_id && (*a == name || *a == tick_row)
+                )
+            });
+            assert!(
+                hit_dummy || aura_on_dummy,
+                "{}: aimed at the dummy, but it did not land on it",
+                listing.label
+            );
+            aimed_at_dummy += 1;
+        } else {
+            let logged = log.iter().any(|e| e.message.contains(name.as_str()));
+            let on_cooldown = app
+                .world()
+                .get::<Combatant>(caster)
+                .unwrap()
+                .ability_cooldowns
+                .contains_key(&ability);
+            assert!(
+                logged || on_cooldown || aura_on_caster || aura_on_dummy,
+                "{}: the pass ended with no trace of the cast landing",
+                listing.label
+            );
+        }
         for _ in 0..3 {
             app.update();
         }
@@ -327,13 +355,15 @@ fn play_every_talent_entry(class: CharacterClass) {
         .collect();
     assert!(!expected.is_empty(), "{class:?} has no talent ability");
     assert_eq!(played, expected);
+    aimed_at_dummy
 }
 
 macro_rules! talent_entries_play {
     ($($name:ident: $class:expr,)*) => {$(
         #[test]
         fn $name() {
-            play_every_talent_entry($class);
+            // Not vacuous: each class has a talent entry aimed at the dummy.
+            assert!(play_every_talent_entry($class) > 0, "{:?}", $class);
         }
     )*};
 }

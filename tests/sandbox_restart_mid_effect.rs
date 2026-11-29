@@ -30,11 +30,16 @@ use arenasim::combat::CombatPlugin;
 use arenasim::states::animation_sandbox::playback::{
     entries_for_class, SandboxEntry, SandboxPlayback,
 };
-use arenasim::states::animation_sandbox::{SandboxConfig, SandboxEntity, SandboxStage};
+use arenasim::states::animation_sandbox::{
+    staged_build, SandboxConfig, SandboxEntity, SandboxStage,
+};
 use arenasim::states::match_config::CharacterClass;
+use arenasim::states::play_match::abilities::AbilityType;
+use arenasim::states::play_match::ability_book::AbilityBook;
 use arenasim::states::play_match::ability_config::AbilityDefinitions;
 use arenasim::states::play_match::components::{Combatant, PlayMatchEntity};
 use arenasim::states::play_match::equipment::EquipmentPlugin;
+use arenasim::states::play_match::talents::TalentDefinitions;
 use arenasim::states::play_match::{AbilityConfigPlugin, MapConfigPlugin, MovementConfigPlugin};
 use arenasim::states::{GameState, StatesPlugin};
 
@@ -91,6 +96,41 @@ fn leftovers(app: &mut App) -> (Vec<Entity>, usize) {
         .collect();
     let rigs = all.iter().filter(|(_, has)| *has).count();
     (all.into_iter().map(|(e, _)| e).collect(), rigs)
+}
+
+/// The staged caster is the one `entry` asks for ([`staged_build`]), and
+/// nothing more: its recorded build is that build, and its book is the book
+/// that build and its choices resolve to, ability for ability, locks and
+/// patched configs included. A plain entry after a talent one is played on
+/// the untalented caster, not on the talented one that holds the whole base
+/// kit as well.
+fn assert_staged_for(app: &App, class: CharacterClass, entry: SandboxEntry, label: &str) {
+    let abilities = app.world().resource::<AbilityDefinitions>();
+    let talents = app.world().resource::<TalentDefinitions>();
+    let expected = staged_build(talents, abilities, class, Some(entry)).unwrap();
+    let stage = app.world().resource::<SandboxStage>();
+    assert_eq!(
+        stage.caster_build, expected,
+        "{label}: staged on another build"
+    );
+    let resolved = talents
+        .resolve_with_choices(abilities, class, &expected.build, &expected.choices)
+        .unwrap();
+    let book = app
+        .world()
+        .get::<Combatant>(stage.caster.unwrap())
+        .unwrap()
+        .book();
+    let entries = |b: &AbilityBook| -> Vec<(AbilityType, bool, String)> {
+        b.iter()
+            .map(|(a, c)| (*a, b.is_locked(*a), format!("{c:?}")))
+            .collect()
+    };
+    assert_eq!(
+        entries(book),
+        entries(resolved.book()),
+        "{label}: the caster's book is not its build's"
+    );
 }
 
 /// Restart every previewable entry of `class` mid-effect, twice. Panics (the
@@ -150,6 +190,7 @@ fn restart_every_entry(class: CharacterClass) -> usize {
                 }
                 SandboxEntry::Body(_) => None,
             };
+            assert_staged_for(&app, class, listing.entry, &listing.label);
             if let Some(ability) = caster_ability {
                 let caster = app.world().resource::<SandboxStage>().caster.unwrap();
                 let book = app.world().get::<Combatant>(caster).unwrap().book();
@@ -226,6 +267,7 @@ fn switch_every_entry_mid_effect(class: CharacterClass) -> (usize, usize) {
             playback.restart_requested = true;
         }
         app.update();
+        assert_staged_for(&app, class, listing.entry, &listing.label);
         if app.world().resource::<SandboxStage>().caster != Some(old) {
             restaged += 1;
             if !old_tree.is_empty() {
