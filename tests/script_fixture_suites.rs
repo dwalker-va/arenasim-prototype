@@ -150,3 +150,14 @@ fn as301_arms_fixture_suite_passes() {
 fn tbc_spell_categories_fixture_suite_passes() {
     run_suite("scripts/tests/test_tbc_spell_categories.py");
 }
+
+/// The gate record (AS-516): a record keyed by the tree, so a merge with an
+/// already gated tree reuses it; the dirty-tree refusal; resume skipping the
+/// green steps; verify refusing a mismatched toolchain, lock or tree; and the
+/// byte-identity diff over every file it compares, with its non-vacuity
+/// counts. Reviewers trust the record instead of re-running the gates, so a
+/// check here that stopped biting would pass a red tree.
+#[test]
+fn gate_fixture_suite_passes() {
+    run_suite("scripts/tests/test_gate.py");
+}
