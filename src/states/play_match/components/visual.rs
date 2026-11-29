@@ -1825,13 +1825,15 @@ pub enum HealCastKind {
     /// instant with no cast window (Aura Mastery, Blessing of Sacrifice,
     /// Repentance, Divine Protection). Only ever a launch.
     HolyFlash,
-    /// The Priest's Shadow casts (AS-449): `shadow_precast_low_hand.m2`
-    /// (fdid 166807), which every precast and cast kit of Shadow Word: Pain
-    /// (217/218), Vampiric Embrace (217/218), Silence (114/418) and Mind
-    /// Blast (114/218) attaches to both hands. No mesh: three emitters, green
-    /// licks that darken to black smoke, and a pulsing green and a pulsing
-    /// violet ring (`rendering/effects/heal_cast.rs`, *The Shadow hands*).
-    /// Mind Blast's cast bar loops it; an instant plays the cast kit alone.
+    /// The Shadow casts: `shadow_precast_low_hand.m2` (fdid 166807), which
+    /// kits 114, 118, 217, 218 and 418 attach to both hands. The Priest's
+    /// Shadow Word: Pain, Vampiric Embrace, Silence and Mind Blast (AS-449)
+    /// and the Warlock's Shadow Bolt, Fear, Corruption, curses, Death Coil,
+    /// Life Tap, Siphon Life and Shadowburn (AS-512) cast with it. No mesh:
+    /// three emitters, green licks that darken to black smoke, and a pulsing
+    /// green and a pulsing violet ring (`rendering/effects/heal_cast.rs`,
+    /// *The Shadow hands*). A cast bar loops it; an instant plays the cast
+    /// kit alone.
     Shadow,
 }
 
@@ -1903,6 +1905,26 @@ impl HealCastKind {
             | AbilityType::VampiricEmbrace
             | AbilityType::Silence
             | AbilityType::MindBlast => Some(HealCastKind::Shadow),
+            // The Warlock's casts on the same model (AS-512): every one whose
+            // precast or cast kit is 114, 118, 217 or 218 in the Classic
+            // client's Warlock book (`db2_spell_sweep.py --skill-line 354 355
+            // 593 --caster-anims`). Shadow Bolt's and Fear's cast bars loop
+            // it; the instants the Warlock AI applies inline fire it off
+            // `InstantAbilityFired` (Life Tap's marker already carried its
+            // landing); Shadowburn's zero-length cast off its `Landed`
+            // marker. Immolate (60/61), Conflagrate (30/38), Drain Life
+            // (341) and Amplify Curse (4012) cast with other kits.
+            AbilityType::Shadowbolt
+            | AbilityType::Fear
+            | AbilityType::Corruption
+            | AbilityType::CurseOfAgony
+            | AbilityType::CurseOfWeakness
+            | AbilityType::CurseOfTongues
+            | AbilityType::CurseOfExhaustion
+            | AbilityType::DeathCoil
+            | AbilityType::LifeTap
+            | AbilityType::SiphonLife
+            | AbilityType::Shadowburn => Some(HealCastKind::Shadow),
             _ => None,
         }
     }
@@ -3307,6 +3329,10 @@ impl InstantAbilityFired {
             // Priest AI: their markers carry the Shadow hands
             // (`spawn_instant_cast_hands`).
             | ShadowWordPain | VampiricEmbrace | Silence
+            // The Warlock's Shadow instants (AS-512), applied inline in the
+            // Warlock AI, the same way.
+            | Corruption | CurseOfAgony | CurseOfWeakness | CurseOfTongues
+            | CurseOfExhaustion | SiphonLife | DeathCoil
         )
     }
 
@@ -3392,6 +3418,15 @@ pub struct InterruptedBy {
 pub struct LandedCast {
     pub ability: AbilityType,
 }
+
+/// Rides a [`CastEnding`] marker whose cast's hand LOOP the graphical
+/// `consume_heal_cast_endings` ended (into its launch, or dead). So a
+/// `Landed` marker without it is a cast with no cast bar on screen — a
+/// zero-length cast, configured instant or made instant by a next-cast
+/// modifier (Shadow Trance's Shadow Bolt) — and `spawn_instant_cast_hands`
+/// plays its launch alone. Graphical only.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct CastHandLoopEnded;
 
 /// Lifecycle phase of a [`CastingOrb`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

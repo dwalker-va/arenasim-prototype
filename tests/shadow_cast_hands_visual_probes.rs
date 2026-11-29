@@ -1,7 +1,10 @@
-//! Probes for the Priest's Shadow cast hands (`rendering/effects/heal_cast.rs`,
-//! `HealCastKind::Shadow`, AS-449): `shadow_precast_low_hand.m2` on both
-//! spell hands for Shadow Word: Pain, Vampiric Embrace and Silence (played
-//! off their `InstantAbilityFired`) and through Mind Blast's cast bar.
+//! Probes for the Shadow cast hands (`rendering/effects/heal_cast.rs`,
+//! `HealCastKind::Shadow`): `shadow_precast_low_hand.m2` on both spell hands
+//! for the Priest's Shadow Word: Pain, Vampiric Embrace and Silence (AS-449)
+//! and the Warlock's Corruption, curses, Siphon Life, Death Coil and Life Tap
+//! (AS-512), played off their `InstantAbilityFired`; for Shadowburn and a
+//! Shadow Bolt made instant, off their zero-length cast's `Landed` marker;
+//! and through the cast bars of Mind Blast, Shadow Bolt and Fear.
 //!
 //! What is asserted is what is DRAWN, in world space through
 //! `GlobalTransform` and the spawned materials, meshes and textures, against
@@ -22,14 +25,16 @@ use bevy::render::mesh::MeshAabb;
 use bevy::time::TimeUpdateStrategy;
 use bevy::transform::TransformSystem;
 
+use arenasim::states::match_config::WarlockCurse;
 use arenasim::states::play_match::abilities::AbilityType;
 use arenasim::states::play_match::ability_config::AbilityDefinitions;
 use arenasim::states::play_match::class_ai::scene::{DecisionView, Scene};
 use arenasim::states::play_match::components::{
     ActiveAuras, Aura, AuraPending, AuraType, CastEnding, CastEndingKind, CastingOrb, CastingState,
     Combatant, HealCastHand, HealCastKind, HealCastPhase, HealCastShadowMote, InstantAbilityFired,
-    PlayMatchEntity, PolymorphedVisual, VisualBody,
+    LandedCast, PlayMatchEntity, PolymorphedVisual, VisualBody,
 };
+use arenasim::states::play_match::next_cast::{NextCastModifier, NextCastScope};
 use arenasim::states::play_match::{
     billboard_heal_cast_glows, cleanup_heal_cast_glows, cleanup_play_match,
     consume_cast_ending_signals, consume_heal_cast_endings, place_shadow_hands, spawn_casting_orbs,
@@ -180,10 +185,15 @@ impl Harness {
     /// A Priest as `spawn_combatant` builds it: a `PlayMatchEntity` at the
     /// game's capsule height with a `VisualBody` child.
     fn priest(&mut self, at: Vec3) -> (Entity, Entity) {
+        self.unit(CharacterClass::Priest, at)
+    }
+
+    /// A unit of `class`, built the same way.
+    fn unit(&mut self, class: CharacterClass, at: Vec3) -> (Entity, Entity) {
         let world = self.app.world_mut();
         let priest = world
             .spawn((
-                Combatant::new(1, 0, CharacterClass::Priest),
+                Combatant::new(1, 0, class),
                 Transform::from_translation(at),
                 ActiveAuras::default(),
                 PlayMatchEntity,
@@ -208,18 +218,38 @@ impl Harness {
         ));
     }
 
-    fn begin_mind_blast(&mut self, priest: Entity) {
+    /// `caster` begins `ability`'s cast bar, at its configured cast time.
+    fn begin_cast(&mut self, caster: Entity, ability: AbilityType) {
         let cast_time = AbilityDefinitions::default()
-            .get_unchecked(&AbilityType::MindBlast)
+            .get_unchecked(&ability)
             .cast_time;
+        assert!(cast_time > 0.0, "{ability:?} has a cast bar");
         self.app
             .world_mut()
-            .entity_mut(priest)
-            .insert(CastingState::new(AbilityType::MindBlast, priest, cast_time));
+            .entity_mut(caster)
+            .insert(CastingState::new(ability, caster, cast_time));
+    }
+
+    /// A zero-length cast of `ability` lands, as `process_casting` lands
+    /// one: its `CastingState` came and went inside one sim tick, unseen,
+    /// and its `Landed` marker names it.
+    fn land_zero_length(&mut self, caster: Entity, ability: AbilityType) {
+        self.app.world_mut().spawn((
+            CastEnding {
+                caster,
+                kind: CastEndingKind::Landed,
+            },
+            LandedCast { ability },
+        ));
     }
 
     /// The cast ends as `process_casting` and the interrupt sites end it.
     fn end_cast(&mut self, priest: Entity, kind: CastEndingKind) {
+        let ability = self
+            .app
+            .world()
+            .get::<CastingState>(priest)
+            .map(|c| c.ability);
         if kind == CastEndingKind::Interrupted {
             let mut state = self
                 .app
@@ -234,10 +264,13 @@ impl Harness {
                 .entity_mut(priest)
                 .remove::<CastingState>();
         }
-        self.app.world_mut().spawn(CastEnding {
+        let mut marker = self.app.world_mut().spawn(CastEnding {
             caster: priest,
             kind,
         });
+        if let (CastEndingKind::Landed, Some(ability)) = (kind, ability) {
+            marker.insert(LandedCast { ability });
+        }
     }
 
     fn tick(&mut self, frames: u32) {
@@ -363,11 +396,40 @@ fn assert_ages(label: &str, got: &[f32], want: &[f32]) {
 
 // ── routing ────────────────────────────────────────────────────────────────
 
-/// Exactly the Priest's four Shadow casts reach the Shadow hands (set
-/// equality over the whole config), the three instants through their
-/// marker and Mind Blast through its cast bar's loop.
+/// The Warlock's casts on the model, from the Classic client's Warlock book
+/// (`scripts/db2_spell_sweep.py --skill-line 354 355 593 --caster-anims`,
+/// build 1.15.9.69547): every sim Warlock ability whose precast or cast kit
+/// is 114, 118, 217 or 218 — the kits that attach
+/// `shadow_precast_low_hand.m2` — with its RON name and its two kits, as
+/// the sweep prints them. Its other casts (Immolate 60/61, Conflagrate
+/// 30/38, Drain Life 341, Amplify Curse 4012) and Unstable Affliction, which
+/// the Classic book lacks, are not on it.
+const WARLOCK_SHADOW_CASTS: [(AbilityType, &str, u32, u32); 11] = [
+    (AbilityType::Shadowbolt, "Shadow Bolt", 114, 118),
+    (AbilityType::Fear, "Fear", 217, 218),
+    (AbilityType::Corruption, "Corruption", 114, 118),
+    (AbilityType::CurseOfAgony, "Curse of Agony", 114, 118),
+    (AbilityType::CurseOfWeakness, "Curse of Weakness", 217, 218),
+    (AbilityType::CurseOfTongues, "Curse of Tongues", 114, 118),
+    (
+        AbilityType::CurseOfExhaustion,
+        "Curse of Exhaustion",
+        114,
+        118,
+    ),
+    (AbilityType::DeathCoil, "Death Coil", 114, 118),
+    (AbilityType::LifeTap, "Life Tap", 217, 218),
+    (AbilityType::SiphonLife, "Siphon Life", 114, 118),
+    (AbilityType::Shadowburn, "Shadowburn", 114, 218),
+];
+
+/// Exactly the Priest's four Shadow casts and the Warlock's eleven reach the
+/// Shadow hands (set equality over the whole config). An instant the class
+/// AI applies inline reaches them through its marker; Shadowburn, a
+/// zero-length cast, through its `Landed` marker; Mind Blast, Shadow Bolt and
+/// Fear through their cast bars' loop.
 #[test]
-fn exactly_the_priests_shadow_casts_reach_the_shadow_hands() {
+fn exactly_the_shadow_casts_reach_the_shadow_hands() {
     let defs = AbilityDefinitions::default();
     let mut routed: Vec<AbilityType> = defs
         .iter()
@@ -381,25 +443,55 @@ fn exactly_the_priests_shadow_casts_reach_the_shadow_hands() {
         AbilityType::Silence,
         AbilityType::MindBlast,
     ];
+    for (ability, name, _, _) in WARLOCK_SHADOW_CASTS {
+        let def = defs.get_unchecked(&ability);
+        assert_eq!(def.class, CharacterClass::Warlock, "{ability:?}");
+        assert_eq!(def.name, name, "{ability:?} is the client's {name}");
+        want.push(ability);
+    }
     want.sort();
     assert_eq!(routed, want);
-    for a in [
+
+    let marked = [
         AbilityType::ShadowWordPain,
         AbilityType::VampiricEmbrace,
         AbilityType::Silence,
-    ] {
+        AbilityType::Corruption,
+        AbilityType::CurseOfAgony,
+        AbilityType::CurseOfWeakness,
+        AbilityType::CurseOfTongues,
+        AbilityType::CurseOfExhaustion,
+        AbilityType::DeathCoil,
+        AbilityType::LifeTap,
+        AbilityType::SiphonLife,
+    ];
+    for a in marked {
         assert!(
             InstantAbilityFired::is_spawned_for(a),
             "{a:?} needs its marker"
         );
         assert_eq!(defs.get_unchecked(&a).cast_time, 0.0, "{a:?} is an instant");
     }
-    assert!(!InstantAbilityFired::is_spawned_for(AbilityType::MindBlast));
-    assert!(defs.get_unchecked(&AbilityType::MindBlast).cast_time > 0.0);
-    assert!(
-        HealCastKind::Shadow.has_precast(),
-        "Mind Blast's kit 114 loops"
+    for a in [
+        AbilityType::MindBlast,
+        AbilityType::Shadowbolt,
+        AbilityType::Fear,
+    ] {
+        assert!(!InstantAbilityFired::is_spawned_for(a), "{a:?}");
+        assert!(
+            defs.get_unchecked(&a).cast_time > 0.0,
+            "{a:?} has a cast bar"
+        );
+    }
+    assert!(!InstantAbilityFired::is_spawned_for(
+        AbilityType::Shadowburn
+    ));
+    assert_eq!(
+        defs.get_unchecked(&AbilityType::Shadowburn).cast_time,
+        0.0,
+        "Shadowburn is a zero-length cast"
     );
+    assert!(HealCastKind::Shadow.has_precast(), "kits 114 and 217 loop");
 }
 
 // ── what is drawn ──────────────────────────────────────────────────────────
@@ -701,7 +793,7 @@ fn every_particle_faces_the_camera_unrolled() {
         .rotation = Quat::from_rotation_y(2.1);
     // A Mind Blast leans the torso back through its loop, while the camera
     // swings round the fight, as the match camera's orbit does.
-    h.begin_mind_blast(priest);
+    h.begin_cast(priest, AbilityType::MindBlast);
     let mut cam = Quat::IDENTITY;
     for f in 0..30 {
         let a = 0.04 * f as f32;
@@ -1020,6 +1112,112 @@ fn the_flash_is_the_same_at_every_frame_rate() {
     }
 }
 
+/// One Shadow Bolt cast bar on the run at 7 yd/s, at frame length `tick`,
+/// landing [`BAR_LANDS`] in, read at `t`: per hand and emitter, each
+/// particle's age and world position in birth order.
+fn bar_played_on_the_run(tick: Duration, t: f32) -> Vec<(f32, Vec<(f32, Vec3)>)> {
+    let mut h = Harness::new(tick);
+    let (warlock, _) = h.unit(CharacterClass::Warlock, run_root(0.0));
+    h.begin_cast(warlock, AbilityType::Shadowbolt);
+    let lands = frames_for(BAR_LANDS, h.dt);
+    let frames = frames_for(t, h.dt);
+    for n in 1..=frames {
+        if n == lands + 1 {
+            h.end_cast(warlock, CastEndingKind::Landed);
+        }
+        h.app
+            .world_mut()
+            .get_mut::<Transform>(warlock)
+            .unwrap()
+            .translation = run_root(n as f32 * h.dt);
+        h.tick(1);
+    }
+    let mut rigs = h.rigs();
+    assert_eq!(rigs.len(), 2, "one pair of hands at {t} s");
+    for r in &rigs {
+        assert!(
+            (r.age - frames as f32 * h.dt).abs() < 1e-5,
+            "rig age {} after {frames} frames of {}",
+            r.age,
+            h.dt
+        );
+    }
+    rigs.sort_by(|a, b| a.side.partial_cmp(&b.side).unwrap());
+    let motes = h.motes();
+    let mut drawn = Vec::new();
+    for r in &rigs {
+        for i in 0..3 {
+            let mut list: Vec<(f32, Vec3)> = motes
+                .iter()
+                .filter(|m| m.rig == r.entity && m.emitter == i)
+                .map(|m| (m.age, m.global.translation()))
+                .collect();
+            list.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+            drawn.push((r.side, list));
+        }
+    }
+    drawn
+}
+
+/// When [`bar_played_on_the_run`]'s Shadow Bolt lands: a whole number of
+/// 8, 16 and 33 ms frames, inside its 2 s cast bar.
+const BAR_LANDS: f32 = 1.056;
+
+/// At 8, 16 and 33 ms frames a Shadow Bolt's cast bar, cast on the run, draws
+/// the same particles, of the same ages, in the same places: in its loop
+/// (0.528 s), in the cast kit after it lands (1.584 s) and in the kit's tail
+/// (2.640 s). Each count is the clock's: the loop and the kit emit on one
+/// clock, from the cast's start to a second past its landing. The places
+/// agree but for particles born in the landing's 33 ms frame, which straddles
+/// the cast posture's step from its lean.
+#[test]
+fn a_cast_bar_is_the_same_at_every_frame_rate() {
+    let (mut compared, mut stepped) = (0, 0);
+    for t in [0.528, 1.584, 2.640] {
+        let runs: Vec<_> = [8, 16, 33]
+            .map(|ms| bar_played_on_the_run(Duration::from_millis(ms), t))
+            .into_iter()
+            .collect();
+        let reference = &runs[0];
+        for (index, (_, list)) in reference.iter().enumerate() {
+            let e = &EMITTERS[index % 3];
+            let got: Vec<f32> = list.iter().map(|(a, _)| *a).collect();
+            assert_ages(
+                &format!("{t} s, list {index}"),
+                &got,
+                &live_ages(e, t, BAR_LANDS + KIT_SECS),
+            );
+        }
+        for (ms, drawn) in [8, 16, 33].iter().zip(&runs) {
+            assert_eq!(drawn.len(), reference.len());
+            for ((_, list), (_, ref_list)) in drawn.iter().zip(reference) {
+                assert_eq!(list.len(), ref_list.len(), "{ms} ms at {t} s");
+                for ((a, p), (ra, rp)) in list.iter().zip(ref_list) {
+                    assert!((a - ra).abs() < 1e-4, "{ms} ms at {t} s: age {a} vs {ra}");
+                    // The landing steps the body from the loop's lean to the
+                    // release's start, and a frame straddling the step places
+                    // a particle born in it on the straight line across it
+                    // (the drawn-hand rule): the one stretch where the frame
+                    // length shows, by at most the step.
+                    let born = t - a;
+                    if born > BAR_LANDS && born < BAR_LANDS + 0.033 {
+                        assert!(p.distance(*rp) < 0.1, "{ms} ms at {t} s: {p} vs {rp}");
+                        stepped += 1;
+                        continue;
+                    }
+                    assert!(p.distance(*rp) < 1e-3, "{ms} ms at {t} s: {p} vs {rp}");
+                    compared += 1;
+                }
+            }
+        }
+    }
+    assert!(compared > 100, "{compared} particles compared");
+    assert!(
+        stepped < compared / 20,
+        "{stepped} particles in the landing's frame"
+    );
+}
+
 /// The rig lasts its kit and its last particle's life, 2.2 s, at every
 /// frame rate: alive a frame before, gone a frame after, with every
 /// particle gone with it.
@@ -1086,22 +1284,40 @@ fn a_hitch_draws_no_particle_past_its_life() {
     );
 }
 
-// ── Mind Blast's cast bar ──────────────────────────────────────────────────
+// ── the cast bars ──────────────────────────────────────────────────────────
 
-/// Mind Blast's cast loops the hands (and no casting orb is drawn): the
+/// The Shadow casts with a cast bar, and who casts each.
+const CAST_BARS: [(CharacterClass, AbilityType); 3] = [
+    (CharacterClass::Priest, AbilityType::MindBlast),
+    (CharacterClass::Warlock, AbilityType::Shadowbolt),
+    (CharacterClass::Warlock, AbilityType::Fear),
+];
+
+/// Each cast bar loops the hands (and no casting orb is drawn): the
 /// emitters run from the cast's start; on landing the cast kit plays the
 /// model's one more second on the same clock and the posture's release
-/// surge is over by then; the rig waits out its last particle, 2.2 s.
+/// surge is over by then; the rig waits out its last particle, 2.2 s. The
+/// landing is the loop's to launch: it flashes no second pair of hands.
 #[test]
-fn mind_blast_loops_the_hands_then_plays_the_cast_kit() {
+fn a_cast_bar_loops_the_hands_then_plays_the_cast_kit() {
+    for (class, ability) in CAST_BARS {
+        cast_bar_loops_then_plays_the_kit(class, ability);
+    }
+}
+
+fn cast_bar_loops_then_plays_the_kit(class: CharacterClass, ability: AbilityType) {
     let mut h = Harness::at_16ms();
-    let (priest, body) = h.priest(Vec3::new(0.0, 1.0, 0.0));
-    h.begin_mind_blast(priest);
-    let cast = 1.008; // 63 frames of the 1.5 s cast
+    let (priest, body) = h.unit(class, Vec3::new(0.0, 1.0, 0.0));
+    h.begin_cast(priest, ability);
+    let cast = 1.008; // 63 frames, inside every one of the cast bars
     h.tick(frames_for(cast, h.dt));
-    assert_eq!(h.count::<CastingOrb>(), 0, "the hands replace the orb");
+    assert_eq!(
+        h.count::<CastingOrb>(),
+        0,
+        "{ability:?}: the hands replace the orb"
+    );
     let rigs = h.rigs();
-    assert_eq!(rigs.len(), 2);
+    assert_eq!(rigs.len(), 2, "{ability:?}");
     assert!(rigs
         .iter()
         .all(|r| r.phase == HealCastPhase::Loop && r.kind == HealCastKind::Shadow));
@@ -1120,7 +1336,11 @@ fn mind_blast_loops_the_hands_then_plays_the_cast_kit() {
     h.tick(landed);
     let t = cast + 0.528;
     let rigs = h.rigs();
-    assert_eq!(rigs.len(), 2, "a landed cast plays its kit");
+    assert_eq!(
+        rigs.len(),
+        2,
+        "{ability:?}: a landed cast plays its kit, once"
+    );
     assert!(rigs
         .iter()
         .all(|r| matches!(r.phase, HealCastPhase::Flare { .. })));
@@ -1157,37 +1377,115 @@ fn mind_blast_loops_the_hands_then_plays_the_cast_kit() {
     assert_eq!(h.count::<HealCastShadowMote>(), 0);
 }
 
-/// An interrupted or fizzled Mind Blast stops the hands dead — every rig
-/// and particle gone on the frame — as every hand family's cast does.
+/// An interrupted or fizzled cast bar stops the hands dead — every rig and
+/// particle gone on the frame — as every hand family's cast does.
 #[test]
-fn an_interrupted_mind_blast_stops_the_hands_dead() {
-    for kind in [CastEndingKind::Interrupted, CastEndingKind::Fizzled] {
-        let mut h = Harness::at_16ms();
-        let (priest, _) = h.priest(Vec3::new(0.0, 1.0, 0.0));
-        h.begin_mind_blast(priest);
-        h.tick(40);
-        assert_eq!(h.rigs().len(), 2);
-        assert!(h.count::<HealCastShadowMote>() > 10);
-        h.end_cast(priest, kind);
-        h.tick(1);
-        assert_eq!(h.rigs().len(), 0, "{kind:?}");
-        assert_eq!(h.count::<HealCastShadowMote>(), 0, "{kind:?}");
+fn an_interrupted_cast_bar_stops_the_hands_dead() {
+    for (class, ability) in CAST_BARS {
+        for kind in [CastEndingKind::Interrupted, CastEndingKind::Fizzled] {
+            let mut h = Harness::at_16ms();
+            let (caster, _) = h.unit(class, Vec3::new(0.0, 1.0, 0.0));
+            h.begin_cast(caster, ability);
+            h.tick(40);
+            assert_eq!(h.rigs().len(), 2, "{ability:?}");
+            assert!(h.count::<HealCastShadowMote>() > 10, "{ability:?}");
+            h.end_cast(caster, kind);
+            h.tick(1);
+            assert_eq!(h.rigs().len(), 0, "{ability:?} {kind:?}");
+            assert_eq!(h.count::<HealCastShadowMote>(), 0, "{ability:?} {kind:?}");
+        }
     }
+}
+
+// ── zero-length casts ──────────────────────────────────────────────────────
+
+/// A zero-length cast of a Shadow ability plays its cast kit alone on both
+/// hands, off its `Landed` marker: Shadowburn, and a Shadow Bolt that Shadow
+/// Trance made instant (configured with a cast bar, cast with none). The
+/// particles are the kit's from the landing's frame on.
+#[test]
+fn a_zero_length_shadow_cast_flashes_its_hands() {
+    for ability in [AbilityType::Shadowburn, AbilityType::Shadowbolt] {
+        let mut h = Harness::at_16ms();
+        let (warlock, _) = h.unit(CharacterClass::Warlock, Vec3::new(0.0, 1.0, 0.0));
+        h.land_zero_length(warlock, ability);
+        let t = 0.528;
+        h.tick(frames_for(t, h.dt));
+        let rigs = h.rigs();
+        assert_eq!(rigs.len(), 2, "{ability:?}");
+        assert!(
+            rigs.iter().all(|r| r.kind == HealCastKind::Shadow
+                && r.caster == warlock
+                && matches!(r.phase, HealCastPhase::Flare { .. })),
+            "{ability:?}: {rigs:?}"
+        );
+        let motes = h.motes();
+        for r in &rigs {
+            for (i, e) in EMITTERS.iter().enumerate() {
+                assert_ages(
+                    &format!("{ability:?} emitter {i}"),
+                    &ages_of(&motes, r.entity, i),
+                    &live_ages(e, t, KIT_SECS),
+                );
+            }
+        }
+    }
+}
+
+/// A landing flashes hands only for the cast it names: a Fizzled or
+/// Interrupted zero-length ending, and a Landed one naming a cast of another
+/// family's or none, draw nothing.
+#[test]
+fn only_a_landed_shadow_cast_flashes() {
+    let mut h = Harness::at_16ms();
+    let (warlock, _) = h.unit(CharacterClass::Warlock, Vec3::new(0.0, 1.0, 0.0));
+    for kind in [CastEndingKind::Fizzled, CastEndingKind::Interrupted] {
+        h.app.world_mut().spawn((
+            CastEnding {
+                caster: warlock,
+                kind,
+            },
+            LandedCast {
+                ability: AbilityType::Shadowburn,
+            },
+        ));
+    }
+    h.land_zero_length(warlock, AbilityType::Immolate);
+    h.land_zero_length(warlock, AbilityType::Conflagrate);
+    h.tick(3);
+    assert_eq!(h.rigs().len(), 0);
+    // The control: the same caster, Shadowburn landed.
+    h.land_zero_length(warlock, AbilityType::Shadowburn);
+    h.tick(1);
+    assert_eq!(h.rigs().len(), 2);
 }
 
 // ── lifecycle ──────────────────────────────────────────────────────────────
 
-/// A Priest wearing what it commonly wears (Shadowform's compound, a Power
-/// Word: Shield, Fortitude), half a second into a Shadow Word: Pain.
-fn dressed_flash() -> (Harness, Entity) {
+/// The flashes the lifecycle is held over: a Priest's Shadow Word: Pain, a
+/// Warlock's Corruption (both off their marker) and its Shadowburn (off its
+/// zero-length cast's landing).
+const FLASHES: [(CharacterClass, AbilityType); 3] = [
+    (CharacterClass::Priest, AbilityType::ShadowWordPain),
+    (CharacterClass::Warlock, AbilityType::Corruption),
+    (CharacterClass::Warlock, AbilityType::Shadowburn),
+];
+
+/// A caster wearing what it commonly wears (a Priest: Shadowform's compound,
+/// a Power Word: Shield, Fortitude), half a second into `ability`'s flash.
+fn dressed_flash((class, ability): (CharacterClass, AbilityType)) -> (Harness, Entity) {
     let mut h = Harness::at_16ms();
-    let (priest, _) = h.priest(Vec3::new(0.0, 1.0, 0.0));
+    let (priest, _) = h.unit(class, Vec3::new(0.0, 1.0, 0.0));
     let defs = AbilityDefinitions::default();
-    for ability in [
-        AbilityType::Shadowform,
-        AbilityType::PowerWordShield,
-        AbilityType::PowerWordFortitude,
-    ] {
+    let dress: &[AbilityType] = match class {
+        CharacterClass::Priest => &[
+            AbilityType::Shadowform,
+            AbilityType::PowerWordShield,
+            AbilityType::PowerWordFortitude,
+        ],
+        _ => &[],
+    };
+    for &ability in dress {
         let aura = AuraPending::from_ability(priest, priest, defs.get_unchecked(&ability))
             .unwrap()
             .aura;
@@ -1198,34 +1496,44 @@ fn dressed_flash() -> (Harness, Entity) {
             .auras
             .push(aura);
     }
-    h.fire(priest, AbilityType::ShadowWordPain);
+    if InstantAbilityFired::is_spawned_for(ability) {
+        h.fire(priest, ability);
+    } else {
+        h.land_zero_length(priest, ability);
+    }
     h.tick(30);
-    assert_eq!(h.rigs().len(), 2);
-    assert!(h.count::<HealCastShadowMote>() > 0);
+    assert_eq!(h.rigs().len(), 2, "{ability:?}");
+    assert!(h.count::<HealCastShadowMote>() > 0, "{ability:?}");
     (h, priest)
 }
 
 /// The hands outlive the cast by up to 2.2 s, so they go with their caster:
 /// on the frame it dies, is polymorphed (the sheep has no hands) or is
 /// despawned, and at the match's end with every `PlayMatchEntity`. The
-/// control, the same Priest left alone, keeps them.
+/// control, the same caster left alone, keeps them.
 #[test]
 fn the_hands_go_with_their_caster() {
-    let (mut h, _) = dressed_flash();
-    h.tick(1);
-    assert_eq!(h.rigs().len(), 2, "the control keeps its hands");
+    for flash in FLASHES {
+        the_hands_go_with(flash);
+    }
+}
 
-    let (mut h, priest_d) = dressed_flash();
+fn the_hands_go_with(flash: (CharacterClass, AbilityType)) {
+    let (mut h, _) = dressed_flash(flash);
+    h.tick(1);
+    assert_eq!(h.rigs().len(), 2, "{flash:?}: the control keeps its hands");
+
+    let (mut h, priest_d) = dressed_flash(flash);
     h.app
         .world_mut()
         .get_mut::<Combatant>(priest_d)
         .unwrap()
         .current_health = 0.0;
     h.tick(1);
-    assert_eq!(h.rigs().len(), 0, "dead");
-    assert_eq!(h.count::<HealCastShadowMote>(), 0, "dead");
+    assert_eq!(h.rigs().len(), 0, "{flash:?}: dead");
+    assert_eq!(h.count::<HealCastShadowMote>(), 0, "{flash:?}: dead");
 
-    let (mut h, priest_s) = dressed_flash();
+    let (mut h, priest_s) = dressed_flash(flash);
     h.app
         .world_mut()
         .entity_mut(priest_s)
@@ -1243,23 +1551,61 @@ fn the_hands_go_with_their_caster() {
             ..Default::default()
         });
     h.tick(1);
-    assert_eq!(h.rigs().len(), 0, "sheeped");
-    assert_eq!(h.count::<HealCastShadowMote>(), 0, "sheeped");
+    assert_eq!(h.rigs().len(), 0, "{flash:?}: sheeped");
+    assert_eq!(h.count::<HealCastShadowMote>(), 0, "{flash:?}: sheeped");
 
-    let (mut h, priest_x) = dressed_flash();
+    let (mut h, priest_x) = dressed_flash(flash);
     h.app.world_mut().entity_mut(priest_x).despawn();
     h.tick(1);
-    assert_eq!(h.rigs().len(), 0, "despawned");
-    assert_eq!(h.count::<HealCastShadowMote>(), 0, "despawned");
+    assert_eq!(h.rigs().len(), 0, "{flash:?}: despawned");
+    assert_eq!(h.count::<HealCastShadowMote>(), 0, "{flash:?}: despawned");
 
-    let (mut h, _) = dressed_flash();
+    let (mut h, _) = dressed_flash(flash);
     h.app
         .world_mut()
         .run_system_once(cleanup_play_match)
         .unwrap();
     h.tick(1);
-    assert_eq!(h.rigs().len(), 0, "match end");
-    assert_eq!(h.count::<HealCastShadowMote>(), 0, "match end");
+    assert_eq!(h.rigs().len(), 0, "{flash:?}: match end");
+    assert_eq!(h.count::<HealCastShadowMote>(), 0, "{flash:?}: match end");
+}
+
+/// A cast bar's hands go with their caster too, mid-loop: on the frame it
+/// dies or is polymorphed, even with its `CastingState` still on it. The
+/// control, the same caster left casting, keeps them.
+#[test]
+fn a_cast_bars_hands_go_with_their_caster() {
+    for (class, ability) in CAST_BARS {
+        for fate in ["control", "dead", "sheeped"] {
+            let mut h = Harness::at_16ms();
+            let (caster, _) = h.unit(class, Vec3::new(0.0, 1.0, 0.0));
+            h.begin_cast(caster, ability);
+            h.tick(30);
+            assert_eq!(h.rigs().len(), 2, "{ability:?}");
+            match fate {
+                "dead" => {
+                    h.app
+                        .world_mut()
+                        .get_mut::<Combatant>(caster)
+                        .unwrap()
+                        .current_health = 0.0;
+                }
+                "sheeped" => {
+                    h.app
+                        .world_mut()
+                        .entity_mut(caster)
+                        .insert(PolymorphedVisual);
+                }
+                _ => {}
+            }
+            h.tick(1);
+            let want = if fate == "control" { 2 } else { 0 };
+            assert_eq!(h.rigs().len(), want, "{ability:?} {fate}");
+            if want == 0 {
+                assert_eq!(h.count::<HealCastShadowMote>(), 0, "{ability:?} {fate}");
+            }
+        }
+    }
 }
 
 /// The hands leave the body they ride alone: its material, mesh and
@@ -1359,11 +1705,16 @@ fn already_on_mage(scene: Scene, ability: AbilityType) -> Scene {
 /// Replays a decision's markers through the real hand system against a
 /// rendered stand-in for the Priest: the Shadow rigs they grew.
 fn hands_from(view: &DecisionView) -> Vec<RigView> {
+    hands_of(view, PRIEST, CharacterClass::Priest)
+}
+
+/// The same, for the decision of `who`, a `class`.
+fn hands_of(view: &DecisionView, who: &str, class: CharacterClass) -> Vec<RigView> {
     let mut h = Harness::at_16ms();
-    let (priest, _) = h.priest(Vec3::new(0.0, 1.0, 0.0));
+    let (caster, _) = h.unit(class, Vec3::new(0.0, 1.0, 0.0));
     for m in &view.instant_markers {
-        assert_eq!(m.caster, PRIEST, "a marker named another caster");
-        h.fire(priest, m.ability);
+        assert_eq!(m.caster, who, "a marker named another caster");
+        h.fire(caster, m.ability);
     }
     h.tick(1);
     h.rigs()
@@ -1460,4 +1811,203 @@ fn a_silenced_or_sheeped_priest_lights_nothing() {
         sheeped.instant_markers
     );
     assert!(hands_from(&sheeped).is_empty());
+}
+
+// ── the real Warlock decisions ─────────────────────────────────────────────
+
+const WARLOCK: &str = "warlock";
+const FOE: &str = "enemy warrior";
+const FOE_HEALER: &str = "enemy healer";
+
+/// A Warlock, topped, its kill target an enemy Warrior 20 yards off.
+fn warlock_scene() -> Scene {
+    warlock_scene_at_mana(1.0)
+}
+
+fn warlock_scene_at_mana(mana: f32) -> Scene {
+    Scene::new()
+        .unit(WARLOCK, 1, CharacterClass::Warlock)
+        .mana(mana)
+        .targeting(FOE)
+        .unit(FOE, 2, CharacterClass::Warrior)
+        .at(20.0, 0.0)
+}
+
+/// `scene` with the Warlock's own `abilities`' auras already on the Warrior.
+fn on_foe(scene: Scene, abilities: &[AbilityType]) -> Scene {
+    let defs = AbilityDefinitions::shipped();
+    let (warlock, foe) = (scene.entity(WARLOCK), scene.entity(FOE));
+    abilities.iter().fold(scene, |scene, ability| {
+        let aura = AuraPending::from_ability(foe, warlock, defs.get_unchecked(ability))
+            .unwrap()
+            .aura;
+        scene.aura_full(FOE, aura)
+    })
+}
+
+fn cursing(mut scene: Scene, curse: WarlockCurse) -> Scene {
+    scene.combatant_mut(WARLOCK).warlock_curse_prefs = vec![curse];
+    scene
+}
+
+/// The Shadow Trance aura a Nightfall proc lands (`talents.ron`).
+fn shadow_trance() -> Aura {
+    Aura {
+        effect_type: AuraType::NextCast,
+        duration: 10.0,
+        magnitude: 1.0,
+        ability_name: "Shadow Trance".into(),
+        next_cast: Some(NextCastModifier {
+            applies_to: NextCastScope::Abilities(vec![AbilityType::Shadowbolt]),
+            instant: true,
+            free: false,
+            crit_chance: 0.0,
+            cast_time_reduction: 0.0,
+            cost_reduction: 0.0,
+            power: 0.0,
+        }),
+        ..Default::default()
+    }
+}
+
+/// The real Warlock AI's inline Shadow instants each spawn exactly one
+/// marker naming the instant and its target (none for Life Tap, which
+/// centres on the Warlock), and that marker lights the Warlock's two hands,
+/// once: Corruption, Siphon Life, each of the four curses, Death Coil's
+/// peel, and Life Tap.
+#[test]
+fn each_shadow_instant_the_warlock_casts_lights_its_hands_once() {
+    use AbilityType::*;
+    let dotted = || on_foe(warlock_scene(), &[Corruption, UnstableAffliction]);
+    let mut cases: Vec<(Scene, AbilityType, Option<&str>)> = vec![
+        (warlock_scene(), Corruption, Some(FOE)),
+        (dotted().grant(WARLOCK, SiphonLife), SiphonLife, Some(FOE)),
+        (warlock_scene().place(FOE, 5.0, 0.0), DeathCoil, Some(FOE)),
+        (warlock_scene_at_mana(0.05), LifeTap, None),
+    ];
+    for curse in WarlockCurse::ALL {
+        cases.push((cursing(dotted(), curse), curse.ability(), Some(FOE)));
+    }
+    let mut seen = Vec::new();
+    for (scene, ability, on) in cases {
+        let view = scene.decide(WARLOCK);
+        assert_eq!(
+            view.chose(),
+            Some((ability, on)),
+            "{ability:?}: {:?}",
+            view.choices
+        );
+        assert_eq!(
+            view.instant_markers.len(),
+            1,
+            "{ability:?}: {:?}",
+            view.instant_markers
+        );
+        let marker = view.instant_markers[0];
+        assert_eq!(
+            (marker.caster, marker.target, marker.ability),
+            (WARLOCK, on, ability)
+        );
+        let rigs = hands_of(&view, WARLOCK, CharacterClass::Warlock);
+        assert_eq!(rigs.len(), 2, "{ability:?} lights both hands once");
+        assert!(rigs.iter().all(|r| r.kind == HealCastKind::Shadow));
+        seen.push(ability);
+    }
+    // Every Warlock instant the hands take off a marker was cast above.
+    let mut want: Vec<AbilityType> = WARLOCK_SHADOW_CASTS
+        .iter()
+        .map(|c| c.0)
+        .filter(|a| InstantAbilityFired::is_spawned_for(*a))
+        .collect();
+    want.sort();
+    seen.sort();
+    assert_eq!(seen, want);
+}
+
+/// The Warlock's other Shadow casts spawn no marker: Shadow Bolt and Fear
+/// have cast bars, which loop the hands; Shadowburn and a Shadow Bolt in
+/// Shadow Trance are zero-length casts, whose landing flashes them
+/// (`a_zero_length_shadow_cast_flashes_its_hands`).
+#[test]
+fn the_warlocks_casts_and_zero_length_casts_spawn_no_marker() {
+    use AbilityType::*;
+    let all_up = || {
+        cursing(
+            on_foe(
+                warlock_scene(),
+                &[Corruption, UnstableAffliction, CurseOfAgony, Immolate],
+            ),
+            WarlockCurse::Agony,
+        )
+    };
+    let cases: [(Scene, AbilityType, &str); 4] = [
+        // Fear on cooldown, so it does not take the Warrior first.
+        (all_up().cooldown(WARLOCK, Fear, 10.0), Shadowbolt, FOE),
+        (
+            all_up().aura_full(WARLOCK, shadow_trance()),
+            Shadowbolt,
+            FOE,
+        ),
+        (
+            on_foe(warlock_scene(), &[Corruption, UnstableAffliction])
+                .unit(FOE_HEALER, 2, CharacterClass::Priest)
+                .at(16.0, 3.0),
+            Fear,
+            FOE_HEALER,
+        ),
+        (
+            warlock_scene()
+                .health_of(FOE, 0.1)
+                .grant(WARLOCK, Shadowburn),
+            Shadowburn,
+            FOE,
+        ),
+    ];
+    for (scene, ability, on) in cases {
+        let view = scene.decide(WARLOCK);
+        assert_eq!(
+            view.chose(),
+            Some((ability, Some(on))),
+            "{ability:?}: {:?}",
+            view.choices
+        );
+        assert!(
+            view.instant_markers.is_empty(),
+            "{ability:?}: {:?}",
+            view.instant_markers
+        );
+    }
+}
+
+/// A silenced Warlock casts none of them, and a polymorphed one decides
+/// nothing at all: no marker, no hands. Each control is the same Warlock
+/// free, which casts Corruption.
+#[test]
+fn a_silenced_or_sheeped_warlock_lights_nothing() {
+    let free = warlock_scene().decide(WARLOCK);
+    assert_eq!(hands_of(&free, WARLOCK, CharacterClass::Warlock).len(), 2);
+
+    let silenced = warlock_scene()
+        .aura(WARLOCK, AuraType::Silence, 5.0)
+        .decide(WARLOCK);
+    assert!(
+        silenced.instant_markers.is_empty(),
+        "{:?}",
+        silenced.instant_markers
+    );
+    assert!(hands_of(&silenced, WARLOCK, CharacterClass::Warlock).is_empty());
+    assert!(silenced
+        .choices
+        .iter()
+        .all(|(a, _)| HealCastKind::for_ability(*a) != Some(HealCastKind::Shadow)));
+
+    let sheeped = warlock_scene()
+        .aura(WARLOCK, AuraType::Polymorph, 8.0)
+        .decide_held(WARLOCK);
+    assert!(
+        sheeped.instant_markers.is_empty(),
+        "{:?}",
+        sheeped.instant_markers
+    );
+    assert!(hands_of(&sheeped, WARLOCK, CharacterClass::Warlock).is_empty());
 }
