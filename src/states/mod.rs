@@ -470,6 +470,17 @@ impl Plugin for StatesPlugin {
                 .before(play_match::consume_swing_signals)
                 .run_if(in_combat_scene),
         )
+        // Hand of Justice's crescents (AS-434, `hand_of_justice.rs`), read
+        // off a landed extra swing's `ExtraSwingLanded` — on the SAME marker
+        // `consume_swing_signals` despawns, so `.before` it is a real
+        // dependency.
+        .add_systems(
+            FixedUpdate,
+            play_match::spawn_extra_swing_crescents
+                .after(CombatSystemPhase::CombatResolution)
+                .before(play_match::consume_swing_signals)
+                .run_if(in_combat_scene),
+        )
         // A ranged auto's held hit reaction, played the frame its projectile
         // arrives. `.after` both projectile updaters — `update_cosmetic_arrows`
         // (Shot) and `update_wand_missiles` (wand) — which leave the arrival
@@ -1026,6 +1037,9 @@ impl Plugin for StatesPlugin {
                 // The Medallion's gold ribbon, on its wearer's drawn body
                 // (`dispel_ribbon.rs`, AS-432).
                 play_match::place_medallion_ribbons,
+                // Hand of Justice's crescents, on the wearer's drawn body
+                // (`hand_of_justice.rs`, AS-434).
+                play_match::place_anchored_crescents,
             )
                 .in_set(play_match::BodyPlacement),
         )
