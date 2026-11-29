@@ -33,7 +33,7 @@ use arenasim::headless::{HeadlessMatchConfig, Stage, Unit};
 use arenasim::states::play_match::class_ai::QueuedAoeHeal;
 use arenasim::states::play_match::components::{
     ActiveAuras, Aura, AuraPending, AuraType, CastingState, ChannelingState, Combatant,
-    FloatingCombatText, HolyShockHealPending, Pet, PlayMatchEntity,
+    FloatingCombatText, FloatingTextState, HolyShockHealPending, Pet, PlayMatchEntity,
 };
 use arenasim::states::play_match::instant_landings::InstantLandings;
 use arenasim::states::play_match::reference_builds::BuildSpec;
@@ -53,6 +53,9 @@ struct Number {
     stamp: String,
     /// The unit it floats over, by its combat-log name.
     over: String,
+    /// The slot of that unit's floating-text pattern it stands in (0, 1, 2),
+    /// read off its offset along x.
+    slot: usize,
     text: String,
     heal: bool,
     crit: bool,
@@ -74,15 +77,15 @@ fn record_numbers(sink: Arc<Mutex<Vec<Number>>>) -> impl FnOnce(&mut World) + Se
                     FCT_HORIZONTAL_SPREAD * 0.4,
                     FCT_HORIZONTAL_SPREAD * -0.4,
                 ];
-                let over: Vec<String> = units
+                let over: Vec<(String, usize)> = units
                     .iter()
-                    .filter(|(_, t, _)| {
-                        (at.z - t.translation.z).abs() < 1e-3
-                            && offsets
-                                .iter()
-                                .any(|o| (at.x - o - t.translation.x).abs() < 1e-3)
+                    .filter(|(_, t, _)| (at.z - t.translation.z).abs() < 1e-3)
+                    .filter_map(|(c, t, pet)| {
+                        offsets
+                            .iter()
+                            .position(|o| (at.x - o - t.translation.x).abs() < 1e-3)
+                            .map(|slot| (combat_log_id_for(c, pet).to_string(), slot))
                     })
-                    .map(|(c, _, pet)| combat_log_id_for(c, pet).to_string())
                     .collect();
                 assert_eq!(
                     over.len(),
@@ -92,7 +95,8 @@ fn record_numbers(sink: Arc<Mutex<Vec<Number>>>) -> impl FnOnce(&mut World) + Se
                 );
                 sink.lock().unwrap().push(Number {
                     stamp: format!("{:.2}", log.match_time),
-                    over: over[0].clone(),
+                    over: over[0].0.clone(),
+                    slot: over[0].1,
                     text: text.text.clone(),
                     heal: text.color == arenasim::ui::theme::fct::HEAL,
                     crit: text.is_crit,
@@ -777,9 +781,10 @@ const FELHUNTER: Unit = Unit::pet_of(1, 0);
 const FELHUNTER_ID: &str = "Team 1 Felhunter #1";
 
 /// A Warlock slowed by the held Mage's Frostbolt, its Felhunter `missing`
-/// below full at its side: the Felhunter devours the slow as the gates open,
-/// and Devour Magic heals it (`process_dispels`). Returns the run and the
-/// stamp of the devour.
+/// below full at its side, the Felhunter's next floating text due in slot 1
+/// of its pattern: the Felhunter devours the slow as the gates open, and
+/// Devour Magic heals it (`process_dispels`). Returns the run and the stamp
+/// of the devour.
 fn devour(missing_health: f32) -> (Run, String) {
     let config = HeadlessMatchConfig {
         team1: vec!["Warlock".into()],
@@ -797,6 +802,13 @@ fn devour(missing_health: f32) -> (Run, String) {
         // `process_dispels` heals only a unit that carries `ActiveAuras`, so
         // the Felhunter wears an aura that does nothing.
         .aura(FELHUNTER, inert(7.0))
+        .world(|world| {
+            let e = FELHUNTER.entity(world);
+            world
+                .get_mut::<FloatingTextState>(e)
+                .expect("the Felhunter's pattern")
+                .next_pattern_index = 1;
+        })
         .land(LOCK, AbilityType::Frostbolt, FOE);
     let run = Run::play(config, stage);
     let devours: Vec<String> = run
@@ -806,13 +818,7 @@ fn devour(missing_health: f32) -> (Run, String) {
         .filter(|l| l.contains("[DEVOUR] Frostbolt removed from Team 1 Warlock #1"))
         .map(|l| l[1..l.find("s]").unwrap()].trim().to_string())
         .collect();
-    assert_eq!(
-        devours.len(),
-        1,
-        "one devour:
-{}",
-        run.played.log
-    );
+    assert_eq!(devours.len(), 1, "one devour:\n{}", run.played.log);
     (run, devours[0].clone())
 }
 
@@ -832,7 +838,7 @@ fn a_fully_overhealed_devour_magic_floats_nothing() {
 }
 
 /// A Felhunter 3 below full: Devour Magic's heal lands 3, and floats "+3"
-/// over the Felhunter.
+/// over the Felhunter, in the slot of its pattern that was next.
 #[test]
 fn a_partly_overhealed_devour_magic_floats_what_it_landed() {
     let (run, stamp) = devour(3.0);
@@ -847,6 +853,13 @@ fn a_partly_overhealed_devour_magic_floats_what_it_landed() {
         (stamp.as_str(), FELHUNTER_ID, "3")
     );
     assert_eq!(run.numbers_at(&stamp, FELHUNTER_ID), vec!["+3"]);
+    let slots: Vec<usize> = run
+        .numbers
+        .iter()
+        .filter(|n| n.heal && n.stamp == stamp && n.over == FELHUNTER_ID)
+        .map(|n| n.slot)
+        .collect();
+    assert_eq!(slots, vec![1], "the number takes the pattern's next slot");
     run.assert_heal_numbers_follow_the_rule();
 }
 
