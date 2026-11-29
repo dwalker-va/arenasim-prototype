@@ -795,6 +795,58 @@ fn land_instant(h: &mut Harness, caster: Entity, ability: AbilityType) {
     ));
 }
 
+/// A Flash of Light made instant (The Art of War's next-cast modifier) is a
+/// zero-length cast: its `CastingState` comes and goes inside one sim tick,
+/// so no loop ever plays, and its `Landed` marker flashes the Holy launch on
+/// both hands. Its control, a hard-cast Flash of Light, loops two rigs that
+/// the same landing turns into the launch, and flashes no second pair.
+#[test]
+fn an_instant_flash_of_light_flashes_its_holy_hands() {
+    let flash = |h: &mut Harness| -> Vec<(HealCastKind, HealCastPhase)> {
+        let mut q = h.app.world_mut().query::<&HealCastHand>();
+        q.iter(h.app.world()).map(|r| (r.kind, r.phase)).collect()
+    };
+    let is_launch = |rigs: &[(HealCastKind, HealCastPhase)]| {
+        rigs.len() == 2
+            && rigs.iter().all(|(kind, phase)| {
+                *kind == HealCastKind::Holy && matches!(phase, HealCastPhase::Flare { .. })
+            })
+    };
+
+    let mut h = Harness::new();
+    let (paladin, _) = h.spawn_caster(CharacterClass::Paladin, Vec3::new(0.0, 1.0, 0.0));
+    land_instant(&mut h, paladin, AbilityType::FlashOfLight);
+    h.tick(1);
+    let rigs = flash(&mut h);
+    assert!(is_launch(&rigs), "an instant Flash of Light: {rigs:?}");
+
+    // The control: the hard cast loops, and its landing launches that loop.
+    let mut h = Harness::new();
+    let (paladin, _) = h.spawn_caster(CharacterClass::Paladin, Vec3::new(0.0, 1.0, 0.0));
+    h.begin_cast(paladin, AbilityType::FlashOfLight);
+    h.tick(10);
+    let rigs = flash(&mut h);
+    assert_eq!(rigs.len(), 2, "{rigs:?}");
+    assert!(rigs
+        .iter()
+        .all(|(kind, phase)| *kind == HealCastKind::Holy && *phase == HealCastPhase::Loop));
+    h.end_cast(paladin, CastEndingKind::Landed);
+    // The landing names its cast, as `process_casting`'s does.
+    let marker = {
+        let mut q = h.app.world_mut().query::<(Entity, &CastEnding)>();
+        q.iter(h.app.world()).map(|(e, _)| e).next().unwrap()
+    };
+    h.app.world_mut().entity_mut(marker).insert(LandedCast {
+        ability: AbilityType::FlashOfLight,
+    });
+    h.tick(1);
+    let rigs = flash(&mut h);
+    assert!(
+        is_launch(&rigs),
+        "a hard-cast Flash of Light's landing: {rigs:?}"
+    );
+}
+
 fn rig_kinds(h: &mut Harness) -> Vec<HealCastKind> {
     let mut q = h.app.world_mut().query::<&HealCastHand>();
     q.iter(h.app.world()).map(|r| r.kind).collect()
