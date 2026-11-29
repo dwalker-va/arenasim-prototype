@@ -469,6 +469,17 @@ impl Plugin for StatesPlugin {
                 .before(play_match::consume_swing_signals)
                 .run_if(in_combat_scene),
         )
+        // Hand of Justice's crescents (AS-434, `hand_of_justice.rs`), read
+        // off a landed extra swing's `ExtraSwingLanded` — on the SAME marker
+        // `consume_swing_signals` despawns, so `.before` it is a real
+        // dependency.
+        .add_systems(
+            FixedUpdate,
+            play_match::spawn_extra_swing_crescents
+                .after(CombatSystemPhase::CombatResolution)
+                .before(play_match::consume_swing_signals)
+                .run_if(in_combat_scene),
+        )
         // A ranged auto's held hit reaction, played the frame its projectile
         // arrives. `.after` both projectile updaters — `update_cosmetic_arrows`
         // (Shot) and `update_wand_missiles` (wand) — which leave the arrival
@@ -1021,6 +1032,13 @@ impl Plugin for StatesPlugin {
                 play_match::place_medallion_ribbons,
             )
                 .in_set(play_match::BodyPlacement),
+        )
+        // Hand of Justice's crescents, on the wearer's drawn body
+        // (`hand_of_justice.rs`, AS-434). Its own call: the tuple above is at
+        // Bevy's 20-item limit.
+        .add_systems(
+            PostUpdate,
+            play_match::place_anchored_crescents.in_set(play_match::BodyPlacement),
         )
         // The one sheep rule for DoT states (`dot_state.rs`): hidden on a
         // polymorphed victim, after every system that spawns one.

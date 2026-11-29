@@ -876,6 +876,9 @@ any ring fits either ring socket, and the same item may not occupy both
      `magnitude`, `duration` or `internal_cooldown` (validated), never draws
      the totem's `WindfuryTornado`, grants a white hit's rage when it lands
      and no further extra swing, and logs `X procs <trinket> (extra attack)`.
+     The swing that lands draws Cheap Shot's crescents over its wearer's
+     drawn body (the client's extra attack, 15601; `hand_of_justice.rs`,
+     keyed on the landed swing's `ExtraSwingLanded` marker).
      One swing gets at most ONE extra attack, and the trinket's comes first:
      the totem is rolled only when no trinket fired
      (`combat_core::roll_extra_attack`; TBC, sourced in
