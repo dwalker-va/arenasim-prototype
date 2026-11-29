@@ -67,8 +67,8 @@ pub(super) struct BanterCombatant {
     /// hang a bubble on them without re-deriving the binding.
     pub entity: Entity,
     /// Drives both the class constraints and the `{target}` substitution — the
-    /// repo has no per-combatant names (`assets/config/characters.ron` carries
-    /// class-level names only), so class is the only handle banter has.
+    /// repo has no per-combatant names, only class names, so class is the only
+    /// handle banter has.
     pub class: CharacterClass,
     /// Never bound as a speaker when `false`.
     ///
