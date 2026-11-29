@@ -48,8 +48,9 @@ overrun its time budget (`--budget`, 540 s by default so one call fits a
 carries on. Integration targets are recorded one by one, so a cut chunk keeps
 the targets it finished.
 
-**Byte-identity** (`--byte-identity`) builds the base (`--base`, default the
-merge-base of HEAD and `origin/main`, recorded explicitly) in a cached
+**Byte-identity** (`--byte-identity`) builds the base (`--base`; by default
+the `--merged-with` ref itself, else the merge-base of HEAD and `origin/main`;
+recorded explicitly) in a cached
 detached worktree under the store, never in the caller's tree, and caches its
 binary by SHA with the base's `assets/` beside it. It runs the same batch
 JSONL on both binaries and diffs the CSVs, then diffs `--logs N` full
@@ -164,8 +165,27 @@ class Outcome:
         return self.rc == 0 and not self.timed_out
 
 
+# Process groups of the children running now, so a signal that ends gate.py
+# ends them too (they run in their own session, so the caller's kill of
+# gate.py's group would not reach them).
+_LIVE_GROUPS = set()
+
+
+def _end_children(signum, frame):
+    for pgid in list(_LIVE_GROUPS):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            pass
+    raise SystemExit(128 + signum)
+
+
 class Runner:
     """Every process the tool starts goes through here."""
+
+    # When set, the process group of the streamed child is written here while
+    # it runs, so a later run can reap it if gate.py was SIGKILLed.
+    pidfile = None
 
     def capture(self, cmd, cwd, env=None):
         """Run to completion; return (rc, stdout, stderr) as text."""
@@ -190,7 +210,10 @@ class Runner:
         start = time.monotonic()
         lines = []
         with open(log_path, "a", encoding="utf-8", errors="replace") as log:
-            log.write("$ (cd %s && %s)\n" % (cwd, " ".join(shlex.quote(c) for c in cmd)))
+            override = ""
+            if env and env.get("CARGO_TARGET_DIR") != os.environ.get("CARGO_TARGET_DIR"):
+                override = "CARGO_TARGET_DIR=%s " % shlex.quote(env.get("CARGO_TARGET_DIR", ""))
+            log.write("$ (cd %s && %s%s)\n" % (cwd, override, " ".join(shlex.quote(c) for c in cmd)))
             log.flush()
             try:
                 proc = subprocess.Popen(
@@ -204,45 +227,57 @@ class Runner:
             except OSError as exc:
                 log.write("could not start: %s\n" % exc)
                 return Outcome(127, False, [(0.0, str(exc))], 0.0)
-            q = queue.Queue()
+            _LIVE_GROUPS.add(proc.pid)
+            if self.pidfile:
+                with open(self.pidfile, "w") as pf:
+                    pf.write("%d\n" % proc.pid)
+            try:
+                return self._pump(proc, log, start, lines, timeout)
+            finally:
+                _LIVE_GROUPS.discard(proc.pid)
+                if self.pidfile and os.path.exists(self.pidfile):
+                    os.remove(self.pidfile)
 
-            def pump():
-                for raw in iter(proc.stdout.readline, b""):
-                    q.put(raw)
-                q.put(None)
+    def _pump(self, proc, log, start, lines, timeout):
+        q = queue.Queue()
 
-            reader = threading.Thread(target=pump, daemon=True)
-            reader.start()
-            deadline = None if timeout is None else start + timeout
-            timed_out = False
-            while True:
-                wait = 1.0 if deadline is None else max(0.05, min(1.0, deadline - time.monotonic()))
-                try:
-                    item = q.get(timeout=wait)
-                except queue.Empty:
-                    if deadline is not None and time.monotonic() >= deadline:
-                        timed_out = True
-                        break
-                    continue
-                if item is None:
+        def pump():
+            for raw in iter(proc.stdout.readline, b""):
+                q.put(raw)
+            q.put(None)
+
+        reader = threading.Thread(target=pump, daemon=True)
+        reader.start()
+        deadline = None if timeout is None else start + timeout
+        timed_out = False
+        while True:
+            wait = 1.0 if deadline is None else max(0.05, min(1.0, deadline - time.monotonic()))
+            try:
+                item = q.get(timeout=wait)
+            except queue.Empty:
+                if deadline is not None and time.monotonic() >= deadline:
+                    timed_out = True
                     break
-                line = item.decode("utf-8", "replace").rstrip("\n")
-                lines.append((time.monotonic() - start, line))
-                log.write(line + "\n")
-            if timed_out:
-                for sig in (signal.SIGTERM, signal.SIGKILL):
-                    try:
-                        os.killpg(proc.pid, sig)
-                    except OSError:
-                        break
-                    try:
-                        proc.wait(timeout=10)
-                        break
-                    except subprocess.TimeoutExpired:
-                        continue
-                log.write("[gate] killed after %.0fs (time budget)\n" % (timeout or 0))
-            rc = proc.wait()
-            reader.join(timeout=5)
+                continue
+            if item is None:
+                break
+            line = item.decode("utf-8", "replace").rstrip("\n")
+            lines.append((time.monotonic() - start, line))
+            log.write(line + "\n")
+        if timed_out:
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.killpg(proc.pid, sig)
+                except OSError:
+                    break
+                try:
+                    proc.wait(timeout=10)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            log.write("[gate] killed after %.0fs (time budget)\n" % (timeout or 0))
+        rc = proc.wait()
+        reader.join(timeout=5)
         return Outcome(rc, timed_out, lines, time.monotonic() - start)
 
 
@@ -344,6 +379,49 @@ def store_dir(repo_path):
     if env:
         return os.path.abspath(env)
     return os.path.join(main_checkout(repo_path), ".gate-records")
+
+
+def ensure_store_ignored(runner, store_path):
+    """Refuse a store inside a work tree that does not ignore it: its files
+    would make that checkout dirty, and a run there would refuse itself."""
+    probe = os.path.dirname(store_path)
+    while probe and not os.path.isdir(probe):
+        probe = os.path.dirname(probe)
+    rc, top, _ = runner.capture(["git", "-C", probe, "rev-parse", "--show-toplevel"], cwd=probe)
+    if rc != 0:
+        return  # not inside a work tree
+    top = top.strip()
+    rc, _, _ = runner.capture(
+        ["git", "-C", top, "check-ignore", "-q", os.path.join(store_path, "probe.json")], cwd=top)
+    if rc != 0:
+        raise GateError(
+            "the record store %s is inside %s, which does not ignore it; add `.gate-records/` "
+            "to its .gitignore (main has it once AS-516 merges) or set GATE_RECORDS_DIR"
+            % (store_path, top))
+
+
+def reap_orphan(runner, pidfile, out):
+    """Kill the cargo a SIGKILLed gate.py left running (its group is in
+    `pidfile`). Called only while holding the lock that pidfile belongs to,
+    so no live run can own that group."""
+    if not os.path.exists(pidfile):
+        return
+    try:
+        with open(pidfile) as f:
+            pgid = int(f.read().strip() or 0)
+    except (OSError, ValueError):
+        pgid = 0
+    os.remove(pidfile)
+    if pgid <= 1:
+        return
+    rc, comm, _ = runner.capture(["ps", "-o", "comm=", "-p", str(pgid)], cwd="/")
+    if rc != 0 or os.path.basename(comm.strip()) != "cargo":
+        return  # gone, or the id now belongs to something that is not ours
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+        out("note  killed the cargo an earlier, killed run left behind (process group %d)" % pgid)
+    except OSError:
+        pass
 
 
 def now_iso():
@@ -619,13 +697,14 @@ def step_line(status, name, secs=None, detail=""):
 
 
 class RunContext:
-    def __init__(self, repo, store, runner, args, out):
+    def __init__(self, repo, store, runner, args, out, started):
         self.repo = repo
         self.store = store
         self.runner = runner
         self.args = args
         self.out = out
-        self.started = time.monotonic()
+        # The CALL's start: a lock wait before the run counts against the budget.
+        self.started = started
         self.budget = args.budget if args.budget and args.budget > 0 else None
         self.history = durations_history(store)
         self.ran_any = False
@@ -663,14 +742,35 @@ class RunContext:
 
 
 def cmd_run(args, runner):
+    started = time.monotonic()
+    budget = args.budget if args.budget and args.budget > 0 else None
+    deadline = None if budget is None else started + budget
     caller = Repo(args.repo, runner)
-    if not (args.tree or args.merged_with):
-        return run_in(args, runner, caller, None)
     if args.tree and args.merged_with:
         raise GateError("pass --tree or --merged-with, not both")
+    store_path = store_dir(caller.path)
+    ensure_store_ignored(runner, store_path)
+    store = Store(store_path)
+    locks = os.path.join(store.path, "locks")
+
+    if not (args.tree or args.merged_with):
+        # One run at a time per checkout: that is also what makes reaping its
+        # orphaned cargo safe.
+        name = "run-%s" % hashlib.sha1(caller.path.encode("utf-8")).hexdigest()[:12]
+        lock = hold_lock(os.path.join(locks, name + ".lock"), deadline)
+        if lock is None:
+            print("INCOMPLETE another gate.py run holds this checkout (%s); run again" % caller.path)
+            return EXIT_INCOMPLETE
+        try:
+            runner.pidfile = os.path.join(locks, name + ".child")
+            reap_orphan(runner, runner.pidfile, Printer())
+            return run_in(args, runner, caller, store, started, None)
+        finally:
+            runner.pidfile = None
+            release_lock(lock)
+
     # Gate a tree nobody has checked out: materialise it in a store-owned
     # worktree, never the caller's, on an unreferenced commit made for it.
-    store = Store(store_dir(caller.path))
     head = caller.commit_of("HEAD")
     if args.merged_with:
         ref = caller.commit_of(args.merged_with)
@@ -680,9 +780,12 @@ def cmd_run(args, runner):
             raise GateError("HEAD does not merge cleanly with %s" % args.merged_with)
         tree, parents = out.split()[0], [ref, head]
         origin = "HEAD %s merged with %s" % (head[:8], args.merged_with)
+        provenance = {"head": head, "merged_with": args.merged_with, "ref_sha": ref,
+                      "base": (ref, "--merged-with %s" % args.merged_with)}
     else:
         tree, parents = caller.tree_of(args.tree), [head]
         origin = "--tree %s" % args.tree
+        provenance = {"head": head, "tree_arg": args.tree}
     cmd = ["git", "-C", caller.path, "-c", "user.name=gate.py", "-c", "user.email=gate.py@localhost",
            "commit-tree", tree, "-m", "gate.py: tree %s (%s)" % (tree, origin)]
     for p in parents:
@@ -691,18 +794,20 @@ def cmd_run(args, runner):
     if rc != 0:
         raise GateError("git commit-tree failed: %s" % err.strip())
     commit = out.strip()
-    budget = args.budget if args.budget and args.budget > 0 else None
-    lock = hold_lock(os.path.join(store.path, "locks", "gate-tree.lock"),
-                     None if budget is None else time.monotonic() + budget)
+    lock = hold_lock(os.path.join(locks, "gate-tree.lock"), deadline)
     if lock is None:
         print("INCOMPLETE tree %s: another run holds the gate worktree; run again" % tree[:12])
         return EXIT_INCOMPLETE
     try:
+        runner.pidfile = os.path.join(locks, "gate-tree.child")
+        reap_orphan(runner, runner.pidfile, Printer())
         path = checkout_cached(caller, store, "gate-tree", commit)
         env = dict(os.environ)
         env["CARGO_TARGET_DIR"] = os.path.join(path, "target")
-        return run_in(args, runner, Repo(path, runner, env), "%s, in %s" % (origin, path))
+        provenance["materialised"] = "%s, in %s" % (origin, path)
+        return run_in(args, runner, Repo(path, runner, env), store, started, provenance)
     finally:
+        runner.pidfile = None
         release_lock(lock)
 
 
@@ -736,8 +841,10 @@ def checkout_cached(repo, store, name, commit):
     or ignored except its `target/`.
     """
     path = os.path.join(store.path, name)
+    err = ""
     if os.path.exists(os.path.join(path, ".git")):
-        repo.runner.capture(["git", "-C", path, "checkout", "-q", "--detach", "--force", commit], cwd=path)
+        _, _, err = repo.runner.capture(
+            ["git", "-C", path, "checkout", "-q", "--detach", "--force", commit], cwd=path)
     else:
         shutil.rmtree(path, ignore_errors=True)
         repo.git("worktree", "prune")
@@ -745,11 +852,30 @@ def checkout_cached(repo, store, name, commit):
     repo.runner.capture(["git", "-C", path, "clean", "-q", "-ffdx", "-e", "/target"], cwd=path)
     rc, out, _ = repo.runner.capture(["git", "-C", path, "rev-parse", "HEAD"], cwd=path)
     if out.strip() != commit:
-        raise GateError("could not check the %s worktree out at %s" % (name, commit[:12]))
+        stale = worktree_index_lock(path)
+        if stale:
+            raise GateError(
+                "a stale index.lock blocks the %s worktree: %s. This run holds that worktree's "
+                "lock, so no gate.py is using it; delete the file and run again" % (name, stale))
+        raise GateError("could not check the %s worktree out at %s: %s"
+                        % (name, commit[:12], err.strip()[-300:]))
     return path
 
 
-def run_in(args, runner, repo, materialised):
+def worktree_index_lock(path):
+    """The worktree's `index.lock`, if one is present (a git that died in it)."""
+    dot_git = os.path.join(path, ".git")
+    if not os.path.isfile(dot_git):
+        return None
+    with open(dot_git, encoding="utf-8") as f:
+        m = re.search(r"^gitdir:\s*(.+)$", f.read(), re.M)
+    if not m:
+        return None
+    lock = os.path.join(os.path.normpath(os.path.join(path, m.group(1).strip())), "index.lock")
+    return lock if os.path.exists(lock) else None
+
+
+def run_in(args, runner, repo, store, started, provenance):
     out = Printer()
     dirty = repo.dirty_lines()
     if dirty:
@@ -757,8 +883,8 @@ def run_in(args, runner, repo, materialised):
             "refusing to record from a dirty working tree (%d change%s: %s); commit or "
             "stash first" % (len(dirty), "" if len(dirty) == 1 else "s", capped([d.strip() for d in dirty], 5))
         )
-    store = Store(store_dir(repo.path))
-    ctx = RunContext(repo, store, runner, args, out)
+    ctx = RunContext(repo, store, runner, args, out, started)
+    ctx.default_base = (provenance or {}).get("base")
     ctx.tree = repo.tree_of()
     head = repo.commit_of("HEAD")
     ctx.head = head
@@ -774,14 +900,18 @@ def run_in(args, runner, repo, materialised):
         if head not in rec["commits"]:
             rec["commits"].append(head)
         rec["test_targets"] = names
+        if provenance:
+            src = {k: v for k, v in provenance.items() if k in ("head", "merged_with", "ref_sha", "tree_arg")}
+            if src not in rec.setdefault("sources", []):
+                rec["sources"].append(src)
 
     rec = store.update(ctx.tree, init)
     out(
         "gate: tree %s (%s @ %s), %s, %d test targets"
         % (ctx.tree[:12], repo.branch(), head[:8], tc, len(names))
     )
-    if materialised:
-        out("      materialised from %s" % materialised)
+    if provenance:
+        out("      materialised from %s" % provenance["materialised"])
 
     steps = rec["steps"]
     failed = []
@@ -1164,7 +1294,11 @@ def log_counts(paths, extra):
 
 def run_byte_identity(ctx, target_dir, head):
     args, runner, store, out = ctx.args, ctx.runner, ctx.store, ctx.out
-    base, base_src = resolve_base(ctx.repo, args.base)
+    if not args.base and ctx.default_base:
+        # `--merged-with REF`: the merge is judged against REF itself.
+        base, base_src = ctx.default_base
+    else:
+        base, base_src = resolve_base(ctx.repo, args.base)
     base_tree = ctx.repo.tree_of(base)
     if base_tree == ctx.tree:
         raise GateError(
@@ -1577,7 +1711,10 @@ def build_parser():
 
 def main(argv=None, runner=None):
     args = build_parser().parse_args(argv)
-    runner = runner or Runner()
+    if runner is None:
+        runner = Runner()
+        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            signal.signal(sig, _end_children)
     try:
         if args.cmd == "run":
             return cmd_run(args, runner)

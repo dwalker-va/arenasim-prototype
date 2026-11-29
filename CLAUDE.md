@@ -1809,11 +1809,17 @@ scripts/gate.py show [--step test:registration_audit]   # the record, or one ste
   <ref>`) is gated in one cached worktree under the store, on an unreferenced
   commit, with its own `CARGO_TARGET_DIR`: never in your tree. It is kept for
   incremental builds and cleaned of everything but `target/` before each run.
+  The record names its source (`sources`: the head, and the ref and its SHA).
+- **One run at a time** per checkout, and on the gate worktree: each holds a
+  lock, and waiting for it counts against the budget. A signal to gate.py ends
+  its cargo; a cargo a SIGKILLed run left behind is reaped by the next run.
+  `run` refuses a store inside a checkout that does not ignore `.gate-records/`.
 - **Re-run it until it says GREEN or RED.** Each call stops inside a 540 s
   budget (`--budget`) and exits 3 (INCOMPLETE); the next call skips every step
   already green under the same toolchain and `Cargo.lock`. `--force` re-runs.
-- **Byte-identity** builds the base (`--base`, default the merge-base of HEAD
-  and `origin/main`) in a cached worktree under the store, never in yours, and
+- **Byte-identity** builds the base (`--base`; by default the `--merged-with`
+  ref itself, else the merge-base of HEAD and `origin/main`) in a cached
+  worktree under the store, never in yours, and
   diffs the batch CSV of a preset that fields every class on three maps under
   both profiles, plus `--logs N` (default 6) full logs and traces: the card's
   own `--batch <jsonl>` configs first (each needs a `random_seed`), then a

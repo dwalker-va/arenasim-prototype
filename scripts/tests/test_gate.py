@@ -84,6 +84,7 @@ class World:
         self.swap_on_base_build = None  # a tree target dir another build overwrites
         self.silent = set()  # targets the fake cargo runs without printing them
         self.ok_then_fail = set()  # targets whose binary prints `ok`, then exits non-zero
+        self.metadata_targets = []  # target_directory each `cargo metadata` reported
         self.calls = []  # every streamed command: (cmd, cwd)
         self.captured = []  # every non-git captured command
         self.stream_envs = []  # CARGO_TARGET_DIR each streamed command ran under
@@ -116,16 +117,17 @@ class FakeRunner(gate.Runner):
         self.w = world
 
     def capture(self, cmd, cwd, env=None):
-        if cmd[0] == "git":
+        if cmd[0] in ("git", "ps"):
             p = subprocess.run(cmd, cwd=cwd, env=GIT_ENV, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             return p.returncode, p.stdout.decode(), p.stderr.decode()
         self.w.captured.append(cmd)
+        target_dir = (env if env is not None else os.environ).get("CARGO_TARGET_DIR")
         if cmd[:2] == ["rustc", "-V"]:
             return 0, self.w.toolchain + "\n", ""
         if cmd[:2] == ["cargo", "metadata"]:
             meta = {
                 "workspace_root": cwd,
-                "target_directory": os.path.join(cwd, "target"),
+                "target_directory": target_dir or os.path.join(cwd, "target"),
                 "packages": [{"targets": [
                     {"name": "fixture", "kind": ["lib"], "src_path": os.path.join(cwd, "src/lib.rs")},
                 ] + [
@@ -134,14 +136,15 @@ class FakeRunner(gate.Runner):
                     for n in self.w.targets
                 ]}],
             }
+            self.w.metadata_targets.append(meta["target_directory"])
             return 0, json.dumps(meta), ""
         raise AssertionError("unexpected capture %r" % (cmd,))
 
     def stream(self, cmd, cwd, log_path, timeout=None, env=None):
         self.w.calls.append((cmd, cwd))
-        self.w.stream_envs.append((env or {}).get("CARGO_TARGET_DIR"))
+        self.w.stream_envs.append((env if env is not None else os.environ).get("CARGO_TARGET_DIR"))
         if cmd[0] == "cargo":
-            out = self._cargo(cmd, cwd, env or {})
+            out = self._cargo(cmd, cwd, env if env is not None else dict(os.environ))
         elif os.path.basename(cmd[0]) == "arenasim":
             out = self._binary(cmd)
         else:
@@ -770,11 +773,130 @@ class MaterialisedTree(GateCase):
         self.assertEqual(r.code, 2, r)
         self.assertHas(r, "does not merge cleanly")
 
-    def test_byte_identity_of_the_merge_defaults_to_origin_main(self):
-        r = self.gate("run", "--budget", "0", "--merged-with", "origin/main",
+    def test_byte_identity_of_the_merge_is_judged_against_the_merged_ref(self):
+        # origin/main is stale (the first commit); the ref merged with is main.
+        sh_git(self.repo, "update-ref", "refs/remotes/origin/main", "main~1")
+        r = self.gate("run", "--budget", "0", "--merged-with", "main",
                       "--byte-identity", "--seeds", "1")
         self.assertEqual(r.code, 0, r)
-        self.assertHas(r, "vs %s (origin/main)" % self.main[:8])
+        self.assertHas(r, "vs %s (--merged-with main)" % self.main[:8])
+        with open(os.path.join(self.store(), self.merge_tree + ".json")) as f:
+            rec = json.load(f)
+        (entry,) = rec["byte_identity"].values()
+        self.assertEqual(entry["base"], self.main)
+        self.assertEqual(rec["sources"], [{"head": self.card, "merged_with": "main", "ref_sha": self.main}])
+        r = self.gate("verify", "--merged-with", "main", "--require", "byte-identity")
+        self.assertEqual(r.code, 0, r)
+
+    def hold(self, name, seconds=None):
+        """Take one of the store's locks from here, as another run would."""
+        import fcntl
+        import threading
+        os.makedirs(os.path.join(self.store(), "locks"), exist_ok=True)
+        lf = open(os.path.join(self.store(), "locks", name), "a")
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        if seconds is None:
+            self.addCleanup(lf.close)
+        else:
+            threading.Timer(seconds, lf.close).start()
+        return lf
+
+    def test_a_held_gate_worktree_is_waited_for_not_shared(self):
+        self.hold("gate-tree.lock")
+        r = self.gate("run", "--budget", "1", "--tree", "main")
+        self.assertEqual(r.code, 3, r)
+        self.assertHas(r, "another run holds the gate worktree")
+        self.assertEqual(self.world.cargo_steps(), [])
+
+    def test_the_lock_wait_is_charged_to_the_budget(self):
+        self.world.durations = {n: 1.5 for n in ("fmt", "build", "clippy", "test-build",
+                                                 "test:lib+bins", "test:doc")}
+        self.run_green()  # in place: records every step at 1.5 s
+        self.world.calls.clear()
+        self.hold("gate-tree.lock", seconds=2.0)
+        r = self.gate("run", "--budget", "3", "--tree", "main")
+        self.assertEqual(r.code, 3, r)
+        # 2 s of the 3 went on the wait: the first step always starts, the
+        # second (1.5 s by the record) no longer fits.
+        self.assertEqual(self.world.cargo_steps(), ["fmt"])
+
+    def test_a_failed_checkout_is_refused_and_names_a_stale_index_lock(self):
+        self.run_green("--tree", "main")
+        gitdir = sh_git(self.gate_tree, "rev-parse", "--git-dir")
+        with open(os.path.join(gitdir, "index.lock"), "w") as f:
+            f.write("")
+        r = self.gate("run", "--budget", "0", "--merged-with", "main")
+        self.assertEqual(r.code, 2, r)
+        self.assertHas(r, "a stale index.lock blocks the gate-tree worktree")
+        self.assertHas(r, "index.lock")
+        self.assertFalse(os.path.exists(os.path.join(self.store(), self.merge_tree + ".json")))
+
+    def test_a_callers_cargo_target_dir_never_reaches_the_gate_worktree(self):
+        shared = os.path.join(self.tmp, "shared-target")
+        saved = os.environ.get("CARGO_TARGET_DIR")
+        os.environ["CARGO_TARGET_DIR"] = shared
+        self.addCleanup(lambda: os.environ.pop("CARGO_TARGET_DIR", None) if saved is None
+                        else os.environ.__setitem__("CARGO_TARGET_DIR", saved))
+        r = self.gate("run", "--budget", "0", "--merged-with", "main",
+                      "--byte-identity", "--seeds", "1")
+        self.assertEqual(r.code, 0, r)
+        own = os.path.join(self.gate_tree, "target")
+        self.assertEqual(set(self.world.metadata_targets), {own})
+        cargo_envs = [e for (c, _), e in zip(self.world.calls, self.world.stream_envs)
+                      if c[0] == "cargo" and "base-tree" not in _]
+        self.assertTrue(cargo_envs)
+        self.assertEqual(set(cargo_envs), {own})
+        self.assertFalse(os.path.exists(shared))
+
+    def test_an_orphaned_cargo_from_a_killed_run_is_reaped(self):
+        import signal as _sig
+        import time as _time
+        # A process named cargo: a symlink, since a COPIED system binary is
+        # killed on exec (code signing), which would make this pass vacuously.
+        fake_cargo = os.path.join(self.tmp, "bin", "cargo")
+        os.makedirs(os.path.dirname(fake_cargo))
+        os.symlink("/bin/sleep", fake_cargo)
+        orphan = subprocess.Popen([fake_cargo, "60"], start_new_session=True)
+        self.addCleanup(lambda: orphan.poll() is None and os.killpg(orphan.pid, _sig.SIGKILL))
+        bystander = subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
+        self.addCleanup(lambda: bystander.poll() is None and os.killpg(bystander.pid, _sig.SIGKILL))
+        os.makedirs(os.path.join(self.store(), "locks"), exist_ok=True)
+        with open(os.path.join(self.store(), "locks", "gate-tree.child"), "w") as f:
+            f.write("%d\n" % orphan.pid)
+        _time.sleep(0.3)
+        self.assertIsNone(orphan.poll())  # alive: the kill below is the reaper's
+        self.assertIsNone(bystander.poll())
+        r = self.run_green("--tree", "main")
+        self.assertHas(r, "killed the cargo an earlier, killed run left behind")
+        self.assertEqual(orphan.wait(timeout=10), -_sig.SIGKILL)
+        # Something that is not cargo is never killed, whatever the file says.
+        with open(os.path.join(self.store(), "locks", "gate-tree.child"), "w") as f:
+            f.write("%d\n" % bystander.pid)
+        self.run_green("--tree", "main~1")
+        self.assertIsNone(bystander.poll())
+
+
+class StoreMustBeIgnored(GateCase):
+    def test_a_store_inside_a_checkout_that_does_not_ignore_it_is_refused(self):
+        self.write(".gitignore", "target/\n")
+        self.commit("forget the store")
+        r = self.gate("run", "--budget", "0")
+        self.assertEqual(r.code, 2, r)
+        self.assertHas(r, "does not ignore it")
+        self.assertFalse(os.path.exists(self.store()))
+
+    def test_an_in_place_run_holds_its_checkout(self):
+        os.makedirs(os.path.join(self.store(), "locks"))
+        import fcntl
+        import hashlib
+        name = "run-%s.lock" % hashlib.sha1(os.path.abspath(self.repo).encode()).hexdigest()[:12]
+        lf = open(os.path.join(self.store(), "locks", name), "a")
+        self.addCleanup(lf.close)
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        r = self.gate("run", "--budget", "1")
+        self.assertEqual(r.code, 3, r)
+        self.assertHas(r, "another gate.py run holds this checkout")
+        self.assertEqual(self.world.cargo_steps(), [])
 
 
 class ShowStep(GateCase):
@@ -1014,6 +1136,58 @@ class VerifyBase(GateCase):
         r = self.gate("verify", "--require", "byte-identity")
         self.assertEqual(r.code, 2, r)
         self.assertHas(r, "pass --base")
+
+
+class RealRunner(ScriptTestCase):
+    """The one real `Runner`, on local processes only (`sh`, `sleep`): its
+    kill on a budget cut, its pidfile, and the signal path that ends the
+    children with gate.py. Still offline: nothing here reaches a network."""
+
+    def setUp(self):
+        gate.subprocess = subprocess  # this class alone runs real processes
+        self.addCleanup(install_no_subprocess, gate)
+        self.tmp = self.temp_dir("gate-runner-")
+
+    def test_a_cut_kills_the_whole_process_group(self):
+        marker = os.path.join(self.tmp, "grandchild.pid")
+        cmd = ["/bin/sh", "-c", "sleep 60 & echo $! > %s; echo started; wait" % marker]
+        res = gate.Runner().stream(cmd, self.tmp, os.path.join(self.tmp, "log"), timeout=1.0)
+        self.assertTrue(res.timed_out)
+        # Returned at the cut, not when the grandchild's 60 s ran out.
+        self.assertLess(res.duration, 15)
+        with open(marker) as f:
+            grandchild = int(f.read())
+        import time as _time
+        for _ in range(50):
+            try:
+                os.kill(grandchild, 0)
+            except OSError:
+                break
+            _time.sleep(0.1)
+        else:
+            self.fail("the grandchild sleep outlived the cut")
+        self.assertIn("started", [ln for _, ln in res.lines])
+
+    def test_the_pidfile_names_the_running_group_and_is_removed_after(self):
+        pidfile = os.path.join(self.tmp, "child")
+        r = gate.Runner()
+        r.pidfile = pidfile
+        res = r.stream(["/bin/sh", "-c", "cat %s; echo; echo $$" % pidfile], self.tmp,
+                       os.path.join(self.tmp, "log"))
+        self.assertEqual(res.rc, 0)
+        printed = [ln.strip() for _, ln in res.lines if ln.strip()]
+        self.assertEqual(printed[0], printed[1])  # the file held the child's own group
+        self.assertFalse(os.path.exists(pidfile))
+
+    def test_a_signal_to_gate_ends_its_children(self):
+        child = subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
+        self.addCleanup(lambda: child.poll() is None and child.kill())
+        gate._LIVE_GROUPS.add(child.pid)
+        self.addCleanup(gate._LIVE_GROUPS.discard, child.pid)
+        with self.assertRaises(SystemExit) as cm:
+            gate._end_children(15, None)
+        self.assertEqual(cm.exception.code, 143)
+        self.assertEqual(child.wait(timeout=10), -9)
 
 
 if __name__ == "__main__":
