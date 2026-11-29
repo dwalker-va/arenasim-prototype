@@ -375,6 +375,14 @@ def _killpg_quietly(pgid):
         pass
 
 
+def wait_for_lines(path, n, secs=30, unless=None):
+    """A shell loop that waits (at most `secs`) until `path` holds `n` lines,
+    or until the file `unless` exists."""
+    also = " && [ ! -e %s ]" % unless if unless else ""
+    return ("i=0; while [ \"$(cat %s 2>/dev/null | grep -c .)\" -lt %d ]%s && [ $i -lt %d ]; "
+            "do sleep 0.02; i=$((i+1)); done" % (path, n, also, int(secs / 0.02)))
+
+
 def _kill_quietly(pid):
     try:
         os.kill(pid, signal.SIGKILL)
@@ -1906,8 +1914,10 @@ class RealRunner(ScriptTestCase):
         pidfile = os.path.join(self.tmp, "child")
         r = gate.Runner()
         r.pidfile = pidfile
-        res = r.stream(["/bin/sh", "-c", "cat %s; echo; echo $$" % pidfile], self.tmp,
-                       os.path.join(self.tmp, "log"))
+        # The file is written just after the child starts (its pid is not
+        # known before), so the child waits for it rather than racing it.
+        res = r.stream(["/bin/sh", "-c", "%s; cat %s; echo; echo $$" % (wait_for_lines(pidfile, 1), pidfile)],
+                       self.tmp, os.path.join(self.tmp, "log"))
         self.assertEqual(res.rc, 0)
         printed = [ln.strip() for _, ln in res.lines if ln.strip()]
         pgid, started = printed[0].split("\t")
@@ -1919,17 +1929,22 @@ class RealRunner(ScriptTestCase):
         seen = []
         r = gate.Runner()
         r.pidfile = os.path.join(self.tmp, "child")
+        release = os.path.join(self.tmp, "release")
         import threading
+        # The child runs until the test has looked: no timing to race.
         t = threading.Thread(target=lambda: seen.append(
-            r.stream(["/bin/sh", "-c", "sleep 1; echo done"], self.tmp, os.path.join(self.tmp, "log"))))
+            r.stream(["/bin/sh", "-c", "%s; echo done" % wait_for_lines(release, 1)], self.tmp,
+                     os.path.join(self.tmp, "log"))))
         t.start()
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 30
         while not os.path.exists(r.pidfile) and time.monotonic() < deadline:
             time.sleep(0.02)
         with open(r.pidfile) as f:
             pgid = int(f.read().split("\t")[0])
         live = set(gate._LIVE_GROUPS)
-        t.join(10)
+        with open(release, "w") as f:
+            f.write("go\n")
+        t.join(60)
         self.assertIn(pgid, live)
         self.assertNotIn(pgid, gate._LIVE_GROUPS)
         self.assertEqual(seen[0].rc, 0)
@@ -1994,7 +2009,11 @@ class RealRunner(ScriptTestCase):
         import concurrent.futures
         r = gate.Runner()
         r.pidfile = os.path.join(self.tmp, "child")
-        cmd = ["/bin/sh", "-c", "sleep 1; cat %s" % r.pidfile]
+        # Each waits until all four are listed, or until one has seen them
+        # (a line goes when its child exits, so later ones may never see 4).
+        seen = os.path.join(self.tmp, "seen")
+        cmd = ["/bin/sh", "-c", "%s; cat %s; touch %s"
+               % (wait_for_lines(r.pidfile, 4, unless=seen), r.pidfile, seen)]
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
             outs = list(pool.map(lambda i: r.stream(cmd, self.tmp, os.path.join(self.tmp, "log%d" % i)),
                                  range(4)))
