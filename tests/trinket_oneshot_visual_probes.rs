@@ -762,6 +762,11 @@ fn each_trinket_buff_routes_to_its_one_shot_and_its_siblings_keep_the_band() {
         AuraApplyRoute::for_instance(dragon.effect_type, "Mana Spring Totem"),
         AuraApplyRoute::Band
     );
+    // Its name on a type it does not land routes by the type.
+    assert_eq!(
+        AuraApplyRoute::for_instance(AuraType::AttackPowerIncrease, &dragon.ability_name),
+        AuraApplyRoute::Band
+    );
 }
 
 // ── Spawn ───────────────────────────────────────────────────────────────────
