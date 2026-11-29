@@ -1784,6 +1784,76 @@ with probability ~3e-8 — of order one flipped match per few hundred thousand a
 talking, and a window that DID straddle a grid point would flip at it, so a
 clean 2-ULP bracket over one window is no licence for last-ULP changes at large.
 
+### Gate a tree (`scripts/gate.py`)
+
+The mechanical gates run once per TREE and are recorded, so a reviewer checks
+the record instead of re-running them:
+
+```bash
+scripts/gate.py run                     # fmt, release build, clippy, every cargo test target, doc tests
+scripts/gate.py run --byte-identity     # ... plus headless byte-identity against the base
+scripts/gate.py run --merged-with origin/main   # gate the merge, without checking it out
+scripts/gate.py verify [--require byte-identity] [--tree <hash> | --merged-with origin/main]
+scripts/gate.py show [--step test:registration_audit]   # the record, or one step (exit 1 unless it passed)
+```
+
+- **Keyed by `HEAD^{tree}`**, so a merge or empty commit whose tree was already
+  gated reuses the record. It is never written from a dirty tree (untracked
+  files count), and a step whose tree changed under it is discarded. Records
+  live in the main checkout's gitignored `.gate-records/`, shared by every
+  worktree; each step's full output is a log file the record names. Every
+  integration target is its own step (`test:<target>`), and it passes only on
+  positive evidence: its own `test result: ok.`, or cargo exiting 0. A target
+  cargo was inside when it died (killed, crashed) is a fail, never a pass.
+- **A tree nobody has checked out** (`run --tree <hash>`, `run --merged-with
+  <ref>`) is gated in one cached worktree under the store, on an unreferenced
+  commit, with its own `CARGO_TARGET_DIR`: never in your tree. It is kept for
+  incremental builds and cleaned of everything but `target/` before each run.
+  The record names its source (`sources`: the head, and the ref and its SHA).
+- **One run at a time** per checkout, and on the gate worktree: each holds a
+  lock, and waiting for it counts against the budget. A signal to gate.py ends
+  its cargo; a process a SIGKILLed run left behind is reaped by the next run,
+  only when its pid AND start time still match (a reused pid is never killed).
+  `run` refuses a store inside a checkout that does not ignore `.gate-records/`.
+- **Re-run it until it says GREEN or RED.** Each call stops inside a 540 s
+  budget (`--budget`) and exits 3 (INCOMPLETE); the next call skips every step
+  already green under the same toolchain, `Cargo.lock` and build environment.
+  `--force` re-runs.
+- **The build environment is part of the key**: `RUSTFLAGS`, `RUSTDOCFLAGS`,
+  `CARGO_ENCODED_RUSTFLAGS`, `CARGO_ENCODED_RUSTDOCFLAGS`, `RUSTC`, `RUSTDOC`,
+  `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`, `RUSTC_BOOTSTRAP` (exactly those;
+  `gate.BUILD_ENV_VARS`), every `CARGO_BUILD_*`, `CARGO_PROFILE_*`,
+  `CARGO_TARGET_*` and `CARGO_UNSTABLE_*` (target-dir paths excepted), and
+  every cargo config COPY cargo reads (one per `.cargo/`,
+  `config` before `config.toml`; the checkout's, each parent's, then
+  `$CARGO_HOME`'s), in order. Copies count, not distinct contents: cargo
+  concatenates arrays across them. A worktree under the main checkout reads
+  its own tracked `.cargo/config.toml` and main's, as the gate worktree under
+  `.gate-records/` does. **A record is valid only for the build environment it
+  was made in:** `verify` compares the caller's own environment, so records
+  cross between worktrees under the main checkout and anywhere else (the main
+  checkout itself, an outside `GATE_RECORDS_DIR`) `verify` is RED and the
+  caller runs the gate. It names what differs. **Trust boundary:** the record
+  covers the tree, the toolchain, the lock and the keyed variables; config
+  discovery is matched to cargo for plain directories and symlinks; it does
+  not defend against configs planted in the record store or other deliberate
+  tampering.
+- **Byte-identity** builds the base (`--base`; by default the `--merged-with`
+  ref itself, else the merge-base of HEAD and `origin/main`) in a cached
+  worktree under the store, never in yours, and
+  diffs the batch CSV of a preset that fields every class on three maps under
+  both profiles, plus `--logs N` (default 6) full logs and traces: the card's
+  own `--batch <jsonl>` configs first (each needs a `random_seed`), then a
+  spread over the preset's comps, maps and profiles. It runs a copy of the
+  tree's binary taken right after the build. Name the card's decisive event
+  with `--count NAME=REGEX`: a zero count, no crit lines, no decisive match, a
+  missing or errored match fails as VACUOUS, per the section above.
+- **`verify --require byte-identity` requires a base**: the `--merged-with`
+  ref, else `origin/main`, printed with the result; the latest result against
+  it decides. `--base <sha>` names another, `--base any` opts out.
+- Exit 0 green, 1 red, 2 refused, 3 incomplete. Output is one line per step; a
+  failure prints its failing test names and a capped tail.
+
 ### Run a balance sweep — and pick its TIER first
 
 **[Sweep tiers](docs/design/balance/sweep-tiers.md) is the authority. Read it
