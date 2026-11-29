@@ -1,5 +1,5 @@
 use super::super::abilities::{AbilityType, SpellSchool};
-use super::super::combat_core::CHEAT_DEATH_NAME;
+use super::super::combat_core::{ExtraSwingSource, CHEAT_DEATH_NAME};
 use super::super::demonology::TOUCH_OF_SHADOW_NAME;
 use super::super::match_config::CharacterClass;
 use super::auras::AuraType;
@@ -3193,6 +3193,17 @@ pub struct AutoAttackSwing {
 #[derive(Component, Clone, Copy, Debug)]
 pub struct HeroicStrikeSwing;
 
+/// Rides an [`AutoAttackSwing`] marker when the swing that landed was an EXTRA
+/// swing, naming what granted it: Windfury Totem, or an extra-swing proc item
+/// (Hand of Justice). Inserted on the same marker entity in the apply loop,
+/// so it marks only a swing that LANDED — an avoided extra swing, or one
+/// dropped by its target's same-frame death, has no marker to ride — and the
+/// sim spawns nothing extra. Read by the graphical
+/// `spawn_extra_swing_crescents` (`rendering/effects/hand_of_justice.rs`)
+/// before `consume_swing_signals` despawns the marker.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExtraSwingLanded(pub ExtraSwingSource);
+
 /// A victim's hit reaction: a short downward compression of the
 /// [`VisualBody`] child, one per landed auto-attack.
 ///
@@ -4021,6 +4032,20 @@ pub struct CrescentFlare {
 /// `rogue_crescents::crescent_rung`.
 #[derive(Clone)]
 pub struct CrescentLadder(pub std::sync::Arc<[Handle<Image>]>);
+
+/// Stands a [`CrescentFlare`] on a unit's RENDERED body: the crescent is drawn
+/// `offset` from the body's rendered root (`body_hold::rendered_root`) every
+/// frame, held in front of the body, so a fan worn by a running or bobbing unit
+/// moves with the body the player sees. Hand of Justice's crescents ride their
+/// wearer this way (`hand_of_justice.rs`); a rogue stun's fan, planted where
+/// the stun landed, carries none.
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub struct CrescentAnchor {
+    /// The unit whose drawn body the crescent stands on.
+    pub unit: Entity,
+    /// The crescent's place relative to that body's rendered root.
+    pub offset: Vec3,
+}
 
 /// Hammer of Justice's ground wave: a flat gold arc sweeping outward from the
 /// Paladin's own feet.

@@ -37,7 +37,7 @@ use arenasim::states::{GameState, StatesPlugin};
 
 /// Every `BodyPlacement` system, by name. Adding one, or taking one out, is an
 /// edit here: membership is a judgement the schedule cannot make for itself.
-const PLACEMENTS: [&str; 27] = [
+const PLACEMENTS: [&str; 28] = [
     "place_shield_cards",
     "place_vengeance_hands",
     "place_shadow_hands",
@@ -62,6 +62,7 @@ const PLACEMENTS: [&str; 27] = [
     "place_holy_star_falls",
     "place_holy_starbursts",
     "place_medallion_ribbons",
+    "place_anchored_crescents",
     "hold_body_particles",
     "place_paladin_oneshots",
     "place_repentance_swirls",
@@ -561,8 +562,10 @@ const ORDERINGS: [(&str, &str, &str); 40] = [
 
 /// `FixedUpdate` orderings: the Medallion's break is read inside Phase 1,
 /// after the shifts and directly before the use resolves, so it sees the
-/// wearer exactly as the break does (`medallion.rs`).
-const FIXED_UPDATE_ORDERINGS: [(&str, &str, &str); 2] = [
+/// wearer exactly as the break does (`medallion.rs`); Hand of Justice's
+/// crescents are read off the swings that landed this tick, before their
+/// markers are despawned (`hand_of_justice.rs`).
+const FIXED_UPDATE_ORDERINGS: [(&str, &str, &str); 4] = [
     (
         "process_travel_form",
         "spawn_medallion_breaks",
@@ -572,6 +575,16 @@ const FIXED_UPDATE_ORDERINGS: [(&str, &str, &str); 2] = [
         "spawn_medallion_breaks",
         "process_on_use_items",
         "the break is read before it takes the crowd control off",
+    ),
+    (
+        "combat_auto_attack",
+        "spawn_extra_swing_crescents",
+        "the crescents read the extra swings that landed this tick",
+    ),
+    (
+        "spawn_extra_swing_crescents",
+        "consume_swing_signals",
+        "the crescents read the landed swing's marker before it is despawned",
     ),
 ];
 

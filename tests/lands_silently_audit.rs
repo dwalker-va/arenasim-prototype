@@ -135,6 +135,7 @@ use arenasim::states::play_match::wears_guardian_spirit;
 use arenasim::states::play_match::wears_shadowform_look;
 use arenasim::states::play_match::ChannelVisual;
 use arenasim::states::play_match::DotStateVisual;
+use arenasim::states::play_match::ExtraSwingDraw;
 use arenasim::states::play_match::InterruptLanding;
 use arenasim::states::play_match::SlowTint;
 use arenasim::states::play_match::CRUSADER_STRIKE_LANDING;
@@ -1676,10 +1677,10 @@ const NO_FAMILY: &[(AbilityType, &str)] = &[
 /// An item proc that lands an extra swing (`ProcEffect::ExtraSwing`) lands an
 /// attack, so it is a landing like any ability's — but it is no ability, so
 /// this family scans `items.ron` and is keyed by item. Its swing takes Windfury
-/// Totem's path, and its only possible visual on that path is the totem's
-/// tornado, which a trinket must NOT draw (`ExtraSwingSource`): so the judge
-/// reports what the shared path would draw for the item, and every member is
-/// silent until its own visual lands.
+/// Totem's path, whose tornado a trinket must NOT draw (`ExtraSwingSource`).
+/// The judge asks the one routing the drawing system asks
+/// (`ExtraSwingDraw::of`): an item's swing draws Hand of Justice's crescents
+/// (AS-434), and counts as silent if it would also spin the tornado.
 fn extra_swing_items() -> BTreeSet<&'static str> {
     let items = load_item_definitions().expect("items.ron loads");
     ItemId::all()
@@ -1699,17 +1700,21 @@ fn extra_swing_judge(name: &'static str) -> Option<&'static str> {
         .iter()
         .find(|id| id.as_str() == name)
         .expect("a member is an item");
-    ExtraSwingSource::Trinket(item)
-        .spawns_windfury_tornado()
-        .then_some("WindfuryTornado (Windfury Totem's visual — a trinket must not draw it)")
+    let source = ExtraSwingSource::Trinket(item);
+    match ExtraSwingDraw::of(source) {
+        ExtraSwingDraw::Crescents if !source.spawns_windfury_tornado() => {
+            Some(ExtraSwingDraw::Crescents.describe())
+        }
+        // The tornado, routed or spun, is Windfury Totem's signal: an item
+        // that draws it draws nothing of its own.
+        _ => None,
+    }
 }
 
 const EXTRA_SWING_MEMBERS: &[&str] = &["Gressil", "HandOfJustice"];
 
-/// Both visuals are AS-434's (Hand of Justice's own is the client's Cheap Shot
-/// crescents).
-const EXTRA_SWING_KNOWN_SILENT: &[(&str, &str)] =
-    &[("Gressil", "AS-434"), ("HandOfJustice", "AS-434")];
+/// Every item extra swing draws the crescents (AS-434).
+const EXTRA_SWING_KNOWN_SILENT: &[(&str, &str)] = &[];
 
 #[test]
 fn extra_swing_finds_every_member() {
