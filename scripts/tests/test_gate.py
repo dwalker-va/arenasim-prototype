@@ -1250,7 +1250,7 @@ class CutPoisonsTheIncrementalCache(GateCase):
     def test_a_published_poison_is_cleaned_and_the_step_run_again(self):
         self.world.published_poison = "test-build"
         r = self.run_green()
-        self.assertHas(r, "undefined ThinLTO-local symbol")
+        self.assertHas(r, "undefined Rust symbol")
         self.assertHas(r, "a stale incremental cache, not the code")
         self.assertEqual(self.world.cleans, [["cargo", "clean", "--profile", "dev", "-p", "fixture"]])
         self.assertEqual(self.world.cargo_steps().count("test-build"), 2)
@@ -1276,7 +1276,7 @@ class CutPoisonsTheIncrementalCache(GateCase):
         self.assertEqual(steps["test-build"]["status"], "pass")
         for name in ("test:lib+bins", "test:doc", "test:alpha"):
             self.assertEqual(steps[name]["status"], "fail")
-            self.assertIn("undefined ThinLTO-local symbols after a clean", steps[name]["summary"])
+            self.assertIn("undefined Rust symbols after a clean", steps[name]["summary"])
             self.assertIn("helper.llvm.3474023440946879996", steps[name]["summary"])
 
     def test_a_clean_that_fails_is_not_retried_and_the_step_is_red_and_named(self):
@@ -1307,7 +1307,7 @@ class CutPoisonsTheIncrementalCache(GateCase):
         self.assertEqual(steps["test-build"]["status"], "pass")
         for n in ("alpha", "beta", "gamma"):
             self.assertEqual(steps["test:" + n]["status"], "fail")
-            self.assertIn("undefined ThinLTO-local symbols after a clean", steps["test:" + n]["summary"])
+            self.assertIn("undefined Rust symbols after a clean", steps["test:" + n]["summary"])
 
     def test_a_missing_symbol_of_the_codes_own_is_red_without_a_clean(self):
         self.world.undefined = "_a_c_function_nobody_defines"
@@ -1317,11 +1317,12 @@ class CutPoisonsTheIncrementalCache(GateCase):
         self.assertNotIn("stale incremental cache", r.out)
         self.assertEqual(self.record()["steps"]["test-build"]["summary"], "exit 101")
 
-    def test_a_release_link_failure_is_the_codes_even_on_llvm_symbols(self):
+    def test_a_release_link_failure_is_the_codes_even_on_rust_symbols(self):
         # A release build keeps no incremental cache: nothing to clean.
         self.world.fail_steps = {"build": [
             "  = note: Undefined symbols for architecture arm64:",
             '            "_helper.llvm.123", referenced from:',
+            '            "__RNvCs1_7fixture4main", referenced from:',
             "error: could not compile `fixture` (bin \"fixture\") due to 1 previous error"]}
         r = self.gate("run", "--budget", "0")
         self.assertEqual(r.code, 1, r)
@@ -1355,15 +1356,31 @@ class CutPoisonsTheIncrementalCache(GateCase):
         self.assertEqual(os.listdir(os.path.join(self.repo, "target", "release", "incremental")), [])
         self.assertHas(r, "release/incremental/fixture-0abc")
 
-    def test_the_stale_symbol_reader_takes_both_linkers_and_nothing_else(self):
-        lines = [(0, '            "__RNvCs1_3foo6helper.llvm.3474023440946879996", referenced from:'),
-                 (0, "foo.rs:(.text+0x1): undefined reference to `_RNvCs1_3foo3bar.llvm.77'"),
-                 (0, '            "__RNvCs1_3foo6helper.llvm.3474023440946879996", referenced from:'),
-                 (0, '            "_a_c_function", referenced from:'),
-                 (0, "x.rs: undefined reference to `plain_symbol'"),
-                 (0, '            "_almost.llvm.", referenced from:')]
-        self.assertEqual(gate.stale_lto_symbols(lines),
-                         ["__RNvCs1_3foo6helper.llvm.3474023440946879996", "_RNvCs1_3foo3bar.llvm.77"])
+    def test_the_stale_symbol_reader_takes_rust_names_from_both_linkers_and_nothing_else(self):
+        ld64 = '            "%s", referenced from:'
+        gnu = "foo.rs:(.text+0x1): undefined reference to `%s'"
+        rust = [
+            ld64 % "__RNvCs1_3foo6helper.llvm.3474023440946879996",  # a promoted local
+            ld64 % "_anon.ff99aff40411e9795013c0942f2a5939.94.llvm.8346493492448160468",
+            ld64 % "__RINvNtCs8M_4core3ptr9drop_glueNtCs1_3foo3BarECs2_4test",  # v0, ld64
+            gnu % "_RNvCs1_3foo3bar",  # v0, GNU ld
+            gnu % "_RNvMs0_NtCs1_3foo3BarNtB4_3Baz3new",  # v0 with a disambiguator
+            ld64 % "__ZN3foo3bar17h0123456789abcdefE",  # legacy
+        ]
+        native = [
+            ld64 % "_a_c_function",
+            gnu % "plain_symbol",
+            ld64 % "_almost.llvm.",
+            ld64 % "_Rand_seed",  # a C name that happens to start _R
+            ld64 % "__ZN3foo3barE",  # C++, no Rust hash
+        ]
+        lines = [(0, ln) for ln in rust + [rust[0]] + native]
+        self.assertEqual(gate.stale_rust_symbols(lines),
+                         ["__RNvCs1_3foo6helper.llvm.3474023440946879996",
+                          "_anon.ff99aff40411e9795013c0942f2a5939.94.llvm.8346493492448160468",
+                          "__RINvNtCs8M_4core3ptr9drop_glueNtCs1_3foo3BarECs2_4test",
+                          "_RNvCs1_3foo3bar", "_RNvMs0_NtCs1_3foo3BarNtB4_3Baz3new",
+                          "__ZN3foo3bar17h0123456789abcdefE"])
 
     def test_a_live_rustcs_session_is_kept(self):
         cdir = os.path.join(self.incremental, "fixture-0abc")

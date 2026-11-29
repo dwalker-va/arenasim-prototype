@@ -51,8 +51,8 @@ the targets it finished. A cut returns only once cargo's whole process group
 is gone, and then drops the incremental cache of every crate the killed rustc
 left mid-session, which rustc's in-place ThinLTO keys would otherwise poison
 (`drop_cut_sessions`); the same check runs before every run. A `cargo test`
-that fails to link on undefined `.llvm.` symbols met a poison already
-published: the workspace's dev profile is cleaned and the step run once more.
+that fails to link on undefined Rust symbols met a poison already published:
+the workspace's dev profile is cleaned and the step run once more.
 
 **Byte-identity** (`--byte-identity`) builds the base (`--base`; by default
 the `--merged-with` ref itself, else the merge-base of HEAD and `origin/main`;
@@ -769,50 +769,55 @@ def cargo_metadata(runner, repo_path, env=None):
 # finished session into a new `s-*-working` directory, then rewrites
 # `thin-lto-past-keys.bin` IN PLACE -- through the link, so into the finished
 # session as well. A rustc killed before it finishes (a budget cut, a signal)
-# leaves that finished session holding the killed run's ThinLTO keys beside its
-# own older objects. The next build starts from it, judges objects reusable
-# that the keys no longer describe, and links codegen units of two different
-# builds: undefined `.llvm.` symbols, or a binary carrying another tree's
-# code. rustc publishes a session before it links, so that build's failure is
-# published too, and every build after it reuses the same mixed objects.
+# leaves that finished session holding the killed run's ThinLTO keys beside
+# its own older objects. The next build starts from it, judges objects
+# reusable that the keys no longer describe, and links codegen units of two
+# different builds: undefined Rust symbols, or, where every symbol resolves, a
+# binary that can carry another tree's code. rustc publishes a session before
+# it links, so that build's failure is published too, and every build after it
+# reuses the same mixed objects.
 #
 # The killed session stays on disk, `s-*-working` with its lock free, until the
 # next rustc garbage-collects it; while it is there it names the crate whose
 # cache may be poisoned. So the crate's whole incremental directory is dropped
 # right after a cut and before every run (`drop_cut_sessions`), and a link that
-# meets an already-published poison is healed once (`stale_lto_symbols`).
+# meets an already-published poison is healed once (`stale_rust_symbols`).
 
 CARGO_LOCK_WAIT_SECS = 10.0
-# A symbol only ThinLTO's promotion of a crate-local item produces: no source
-# can leave one undefined, only objects from two builds. ld64 and GNU ld forms.
-STALE_LTO_RE = re.compile(
-    r"""(?:"(?P<a>[^"]*\.llvm\.\d+)", referenced from"""
-    r"""|undefined reference to [`'](?P<b>[^`']*\.llvm\.\d+)')""")
+# The name a failed link reports undefined: ld64's and GNU ld's forms.
+UNDEFINED_RE = re.compile(
+    r"""(?:"(?P<a>[^"]+)", referenced from|undefined reference to [`'](?P<b>[^`']+)')""")
+# Names rustc alone defines and references: no source can leave one undefined,
+# only objects from two builds. A ThinLTO-promoted local (`.llvm.<n>`, the
+# `_anon` constants too), a v0-mangled path (`_R` then a path tag; ld64 adds
+# an underscore), or a legacy-mangled one (its `17h<hash>E`). A C or other
+# native name, which a missing library or a bad `extern` leaves, is none.
+RUST_SYMBOL_RE = re.compile(r"\.llvm\.\d+$|^_?_R\d*[CMXYNIB]|^_?_ZN.*17h[0-9a-f]{16}E$")
 
 
-def stale_lto_symbols(lines):
-    """The undefined ThinLTO-local (`.llvm.<n>`) symbols a failed link names."""
+def stale_rust_symbols(lines):
+    """The undefined Rust symbols a failed link names, in order, once each."""
     found = []
     for _, raw in lines:
-        m = STALE_LTO_RE.search(clean(raw))
+        m = UNDEFINED_RE.search(clean(raw))
         if m:
             sym = m.group("a") or m.group("b")
-            if sym not in found:
+            if RUST_SYMBOL_RE.search(sym) and sym not in found:
                 found.append(sym)
     return found
 
 
 def short_symbol(sym, keep=60):
-    """A mangled name's tail: the crate, the item and its `.llvm.<n>`."""
+    """A mangled name's tail: the instantiating crate, and a `.llvm.<n>`."""
     return sym if len(sym) <= keep else "..." + sym[-keep:]
 
 
 def stale_summary(symbols, cleaned):
     names = capped([short_symbol(s) for s in symbols], 2)
     if cleaned:
-        return ("link failed on undefined ThinLTO-local symbols after a clean of the dev profile "
+        return ("link failed on undefined Rust symbols after a clean of the dev profile "
                 "(%s): a stale incremental cache, or a toolchain fault; not cured by gate.py" % names)
-    return ("link failed on undefined ThinLTO-local symbols (%s): a stale incremental cache, "
+    return ("link failed on undefined Rust symbols (%s): a stale incremental cache, "
             "which `cargo clean` failed to clear (see the log)" % names)
 
 
@@ -1037,20 +1042,20 @@ class RunContext:
 
         A cut drops the incremental cache the killed rustc may have poisoned
         (`drop_cut_sessions`). A `cargo test` whose link fails on undefined
-        ThinLTO-local symbols met a poison already published: the workspace's
+        Rust symbols met a poison already published: the workspace's
         dev-profile artifacts are cleaned and the step run again, once per
         call. Only the run that is returned counts; the cleaned one's lines
         are in the log.
         """
         res = self._stream_once(cmd, log_path)
-        stale = [] if res.timed_out or res.rc == 0 or cmd[1] != "test" else stale_lto_symbols(res.lines)
+        stale = [] if res.timed_out or res.rc == 0 or cmd[1] != "test" else stale_rust_symbols(res.lines)
         if not stale:
             return res
         if self.healed:
             res.stale = stale_summary(stale, cleaned=True)
             return res
         self.healed = True
-        self.out("note  the link failed on %d undefined ThinLTO-local symbol%s (%s): a stale "
+        self.out("note  the link failed on %d undefined Rust symbol%s (%s): a stale "
                  "incremental cache, not the code; cleaning the dev profile and running it again"
                  % (len(stale), "" if len(stale) == 1 else "s",
                     capped([short_symbol(s) for s in stale], 2)))
@@ -1064,9 +1069,9 @@ class RunContext:
             res.stale = stale_summary(stale, cleaned=False)
             return res
         again = self._stream_once(cmd, log_path)
-        if again.timed_out or again.rc == 0 or not stale_lto_symbols(again.lines):
+        if again.timed_out or again.rc == 0 or not stale_rust_symbols(again.lines):
             return again
-        again.stale = stale_summary(stale_lto_symbols(again.lines), cleaned=True)
+        again.stale = stale_summary(stale_rust_symbols(again.lines), cleaned=True)
         return again
 
     def _stream_once(self, cmd, log_path):
