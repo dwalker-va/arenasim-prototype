@@ -80,7 +80,8 @@ const BAND_TYPES: &[AuraType] = &[
     AuraType::ArmorIncrease,
     // Travel Form, which has no apply treatment of its own.
     AuraType::TravelForm,
-    // Haste, the Dragonspine Trophy's proc, until AS-433 draws it by name.
+    // Haste: the band for an unnamed one; Kiss of the Spider's and the
+    // Dragonspine Trophy's are owned by their named one-shots (AS-433).
     AuraType::AttackSpeedIncrease,
     // A primed next cast (the talents' Shadow Trance and the rest), until its
     // tree cards draw each by name.

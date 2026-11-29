@@ -1022,6 +1022,13 @@ impl Plugin for StatesPlugin {
             )
                 .in_set(play_match::BodyPlacement),
         )
+        // The trinket one-shots, on the wearer's drawn body
+        // (`trinket_oneshots.rs`, AS-433). Its own block: the tuple above is
+        // at Bevy's 20-system limit.
+        .add_systems(
+            PostUpdate,
+            play_match::place_trinket_oneshots.in_set(play_match::BodyPlacement),
+        )
         // The one sheep rule for DoT states (`dot_state.rs`): hidden on a
         // polymorphed victim, after every system that spawns one.
         .add_systems(
@@ -1195,6 +1202,24 @@ impl Plugin for StatesPlugin {
                 )
                     .chain(),
             )
+                .after(CombatSystemPhase::CombatResolution)
+                .run_if(in_combat_scene),
+        )
+        // The trinket one-shots (AS-433, `trinket_oneshots.rs`): the
+        // Talisman's runes, Earthstrike's wolf, Kiss of the Spider's ring and
+        // the Dragonspine's fire, each raised as its buff APPEARS in the
+        // wearer's `ActiveAuras` (the aura band's level-state idiom, so at
+        // render rate), with the arcane or nature hands, after the cast
+        // hands' own cleanup as Inner Focus's are. Posed in PostUpdate
+        // (`place_trinket_oneshots`). Graphical-only.
+        .add_systems(
+            Update,
+            (
+                play_match::spawn_trinket_oneshots,
+                play_match::update_trinket_oneshots,
+            )
+                .chain()
+                .after(play_match::cleanup_heal_cast_glows)
                 .after(CombatSystemPhase::CombatResolution)
                 .run_if(in_combat_scene),
         )
