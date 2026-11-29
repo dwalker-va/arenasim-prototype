@@ -103,6 +103,7 @@ use arenasim::states::play_match::components::StarFallLanding;
 use arenasim::states::play_match::components::StarburstLanding;
 use arenasim::states::play_match::components::SwingStyle;
 use arenasim::states::play_match::components::TotemElement;
+use arenasim::states::play_match::components::TrinketOneShotKind;
 use arenasim::states::play_match::components::{is_pain_suppression, is_power_infusion};
 use arenasim::states::play_match::curse_spec;
 use arenasim::states::play_match::demonology::touch_of_shadow_aura;
@@ -131,6 +132,7 @@ use arenasim::states::play_match::talent_procs::TalentProcSlot;
 use arenasim::states::play_match::talents::TalentDefinitions;
 use arenasim::states::play_match::talents::TalentEffect;
 use arenasim::states::play_match::talents::TalentId;
+use arenasim::states::play_match::trinket_oneshot_visual;
 use arenasim::states::play_match::wears_guardian_spirit;
 use arenasim::states::play_match::wears_shadowform_look;
 use arenasim::states::play_match::ChannelVisual;
@@ -418,8 +420,9 @@ fn aura_family(t: AuraType) -> AuraFamily {
         | AuraType::WindfuryBuff
         | AuraType::FearImmunity
         | AuraType::ArmorIncrease
-        // No ability grants haste yet: the Dragonspine Trophy's proc does,
-        // and its band cue draws it until AS-433 gives it its own one-shot.
+        // No ability grants haste yet: Kiss of the Spider's use and the
+        // Dragonspine Trophy's proc do, and each plays its own one-shot
+        // (AS-433; the on-use and proc-buff families below).
         | AuraType::AttackSpeedIncrease
         | AuraType::NextCast
         // The damage-pipeline modifiers (AS-408): stat-shaped buffs and
@@ -1358,12 +1361,22 @@ fn on_use_visual(items: &ItemDefinitions, id: ItemId) -> Option<&'static str> {
     let on_use = item.on_use.as_ref().expect("a member has an on-use");
     match on_use.effect {
         OnUseEffect::CcBreak => on_use_effect_visual(on_use.effect),
-        OnUseEffect::Buff(_) => {
-            let buff = on_use.aura(id, &item.name);
-            (AuraApplyRoute::for_instance(buff.effect_type, &buff.ability_name)
-                == AuraApplyRoute::Band)
-                .then_some(GENERIC_BAND)
+        OnUseEffect::Buff(_) => item_buff_visual(&on_use.aura(id, &item.name)),
+    }
+}
+
+/// What an item's buff draws as it lands: the one-shot its name owns
+/// (`trinket_oneshots.rs`, AS-433), or the generic band wherever the router
+/// sends it there. Built from the aura the item lands, so its name is the
+/// item's own.
+fn item_buff_visual(buff: &Aura) -> Option<&'static str> {
+    match AuraApplyRoute::for_instance(buff.effect_type, &buff.ability_name) {
+        AuraApplyRoute::Band => Some(GENERIC_BAND),
+        AuraApplyRoute::Owned(AuraApplyOwner::TrinketOneShot) => {
+            TrinketOneShotKind::for_aura(buff.effect_type, &buff.ability_name)
+                .map(trinket_oneshot_visual)
         }
+        AuraApplyRoute::Owned(_) => None,
     }
 }
 
@@ -1372,19 +1385,16 @@ fn on_use_visual(items: &ItemDefinitions, id: ItemId) -> Option<&'static str> {
 /// set of members drawn by the bare band must equal this list plus
 /// [`ON_USE_BAND_BY_RULING`], so a new buff on the bare band fails until it
 /// is listed, and an entry whose item gains a one-shot fails until removed.
-const ON_USE_GENERIC_UNTIL: &[(ItemId, &str)] = &[
-    (ItemId::Earthstrike, "AS-433"),
-    (ItemId::KissOfTheSpider, "AS-433"),
-    (ItemId::TalismanOfEphemeralPower, "AS-433"),
-];
+const ON_USE_GENERIC_UNTIL: &[(ItemId, &str)] = &[];
 
 /// On-use buffs that keep the generic band by ruling, not pending a card:
-/// (item, the card that ruled it, why). No design doc records these rulings,
-/// so each cites its card.
+/// (item, the card that ruled it, why), the why naming where the ruling is
+/// recorded.
 const ON_USE_BAND_BY_RULING: &[(ItemId, &str, &str)] = &[(
     ItemId::DiamondFlask,
     "AS-338",
-    "the user ruled the Flask keeps the aura band rather than a one-shot of its own",
+    "Rulings (user, 2026-10-29) in docs/design/2026-10-29-trinket-effects-client-data.md: \
+     \"Diamond Flask: the aura band only\"",
 )];
 
 /// The generic-band debt: the members `judge` draws with [`GENERIC_BAND`]
@@ -1533,6 +1543,86 @@ fn on_use_lands_nothing_silently() {
     if let Err(e) = judged {
         panic!("{e}");
     }
+}
+
+// ── family: proc buffs (items) ──────────────────────────────────────────────
+//
+// A proc trinket's buff lands through `roll_procs` and `apply_pending_auras`,
+// built by `ProcConfig::aura`, so this family scans `items.ron` for every
+// proc whose effect is a buff (the extra swing is its own family, below).
+// Its judge is the on-use family's: the one-shot the buff's name owns, or the
+// generic band, or nothing when the buff's icon is its whole visual.
+
+/// The proc buffs whose landing plays a one-shot of its own (AS-433). Every
+/// other proc buff is drawn by the generic band, or silent by ruling.
+const PROC_BUFF_ONE_SHOTS: &[ItemId] = &[ItemId::DragonspineTrophy];
+
+/// Proc buffs that land nothing in the world by ruling: the icon is the
+/// whole visual.
+const PROC_BUFF_SILENT_BY_DESIGN: &[SilentByDesign<ItemId>] = &[SilentByDesign {
+    ability: ItemId::DarkmoonCardBlueDragon,
+    doc: "docs/design/2026-10-29-trinket-effects-client-data.md",
+    reason: "Rulings (user, 2026-10-29): \"Blue Dragon: icon only\". Neither of its spells \
+             has a SpellXSpellVisual row in either client (§9), so it draws no band either",
+}];
+
+fn proc_buff_visual(items: &ItemDefinitions, id: ItemId) -> Option<&'static str> {
+    let item = items.get_unchecked(&id);
+    let proc = item.proc.as_ref().expect("a member has a proc");
+    item_buff_visual(&proc.aura(id, &item.name))
+}
+
+fn scan_proc_buffs() -> (BTreeSet<ItemId>, ItemDefinitions) {
+    let items = load_item_definitions().expect("items.ron loads");
+    let members = items
+        .iter()
+        .filter(|(_, item)| item.proc.as_ref().is_some_and(|p| p.buff().is_some()))
+        .map(|(id, _)| *id)
+        .collect();
+    (members, items)
+}
+
+/// Every proc buff lands something except exactly those silent by ruling, and
+/// the one-shots are exactly the ones named.
+#[test]
+fn proc_buffs_land_nothing_silently() {
+    let (members, items) = scan_proc_buffs();
+    if let Err(e) = check_rulings("proc-buff", PROC_BUFF_SILENT_BY_DESIGN).and(check_sorted(
+        "proc-buff",
+        "silent-by-design list",
+        PROC_BUFF_SILENT_BY_DESIGN.iter().map(|r| r.ability),
+    )) {
+        panic!("{e}");
+    }
+    for id in PROC_BUFF_ONE_SHOTS
+        .iter()
+        .chain(PROC_BUFF_SILENT_BY_DESIGN.iter().map(|r| &r.ability))
+    {
+        assert!(members.contains(id), "{id:?} is not a proc buff");
+    }
+    let listed: Vec<(ItemId, &str)> = PROC_BUFF_SILENT_BY_DESIGN
+        .iter()
+        .map(|r| (r.ability, r.doc))
+        .collect();
+    let judged = check_judged(
+        "proc-buff",
+        &members,
+        |id| proc_buff_visual(&items, id),
+        &listed,
+    );
+    if let Err(e) = judged {
+        panic!("{e}");
+    }
+    let one_shots: BTreeSet<ItemId> = members
+        .iter()
+        .copied()
+        .filter(|id| proc_buff_visual(&items, *id).is_some_and(|visual| visual != GENERIC_BAND))
+        .collect();
+    assert_eq!(
+        one_shots,
+        PROC_BUFF_ONE_SHOTS.iter().copied().collect::<BTreeSet<_>>(),
+        "the proc buffs with a one-shot of their own"
+    );
 }
 
 // ── family: triggered absorbs (items) ───────────────────────────────────────

@@ -1044,14 +1044,16 @@ impl Plugin for StatesPlugin {
                 .in_set(play_match::BodyPlacement),
         )
         // More `BodyPlacement` systems, a group of their own past Bevy's
-        // tuple limit: Holy Nova's dome and star fall, and the holy
-        // starburst (`holy_nova.rs`, `holy_starburst.rs`).
+        // tuple limit: Holy Nova's dome and star fall, the holy starburst
+        // (`holy_nova.rs`, `holy_starburst.rs`), and the trinket one-shots
+        // on their wearer's drawn body (`trinket_oneshots.rs`, AS-433).
         .add_systems(
             PostUpdate,
             (
                 play_match::place_holy_nova_domes,
                 play_match::place_holy_star_falls,
                 play_match::place_holy_starbursts,
+                play_match::place_trinket_oneshots,
             )
                 .in_set(play_match::BodyPlacement),
         )
@@ -1228,6 +1230,23 @@ impl Plugin for StatesPlugin {
                 )
                     .chain(),
             )
+                .after(CombatSystemPhase::CombatResolution)
+                .run_if(in_combat_scene),
+        )
+        // The trinket one-shots (AS-433, `trinket_oneshots.rs`): the
+        // Talisman's runes, Earthstrike's wolf, Kiss of the Spider's ring and
+        // the Dragonspine's fire, each raised as its buff APPEARS in the
+        // wearer's `ActiveAuras` (the aura band's level-state idiom, so at
+        // render rate), with the arcane or nature hands. Chained, so a
+        // one-shot ages the frame it lands. Posed in PostUpdate
+        // (`place_trinket_oneshots`). Graphical-only.
+        .add_systems(
+            Update,
+            (
+                play_match::spawn_trinket_oneshots,
+                play_match::update_trinket_oneshots,
+            )
+                .chain()
                 .after(CombatSystemPhase::CombatResolution)
                 .run_if(in_combat_scene),
         )

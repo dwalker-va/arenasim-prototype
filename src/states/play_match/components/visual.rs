@@ -1169,6 +1169,93 @@ pub fn is_hemorrhage(aura_type: AuraType, name: &str) -> bool {
     aura_type == AuraType::DamageTakenIncrease && name == HEMORRHAGE_AURA
 }
 
+/// The Talisman of Ephemeral Power's buff: an item aura is named after its
+/// item (`OnUseConfig::aura`), so this is the item's `items.ron` name.
+pub const TALISMAN_OF_EPHEMERAL_POWER_AURA: &str = "Talisman of Ephemeral Power";
+/// Earthstrike's buff, named after its item.
+pub const EARTHSTRIKE_AURA: &str = "Earthstrike";
+/// Kiss of the Spider's haste, named after its item.
+pub const KISS_OF_THE_SPIDER_AURA: &str = "Kiss of the Spider";
+/// The Dragonspine Trophy's haste proc, named after its item
+/// (`ProcConfig::aura`).
+pub const DRAGONSPINE_TROPHY_AURA: &str = "Dragonspine Trophy";
+
+/// Darkmoon Card: Blue Dragon's mana-regeneration proc, named after its item.
+pub const DARKMOON_CARD_BLUE_DRAGON_AURA: &str = "Darkmoon Card: Blue Dragon";
+
+/// Whether an aura of `aura_type` named `name` is Blue Dragon's proc: the
+/// one predicate its routing and the lands-silently audit ask. Neither of its
+/// spells has a `SpellXSpellVisual` row in either client, and the user ruled
+/// it icon only (AS-338, `docs/design/2026-10-29-trinket-effects-client-data.md`,
+/// *Rulings*).
+pub fn is_blue_dragon(aura_type: AuraType, name: &str) -> bool {
+    aura_type == AuraType::ManaRegenIncrease && name == DARKMOON_CARD_BLUE_DRAGON_AURA
+}
+
+/// The one-shot a trinket's buff plays on its wearer the moment it lands
+/// (AS-433, `rendering/effects/trinket_oneshots.rs`). None has a state, in
+/// the client or here: the buff bar's icon carries the duration. Each owns its
+/// buff's application by NAME, because its type is shared with buffs that
+/// keep the band (Flametongue Totem's spell power, Battle Shout's attack
+/// power, any other haste).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, PartialOrd, Ord)]
+pub enum TrinketOneShotKind {
+    /// Talisman of Ephemeral Power: `amplifymagic_impact_base.m2` (kit 991),
+    /// a red rune disc slamming down at the feet and a column of rune rings
+    /// rising through the body, 2.5 s, after the arcane hand flash.
+    Talisman,
+    /// Earthstrike: `aspectwolf_impact_head.m2` (kit 2829), a green wolf glyph
+    /// popping over the head, 0.67 s, after the nature hand flash.
+    Earthstrike,
+    /// Kiss of the Spider: Sprint's `sprint_cast_base.m2` (kit 395), a blue
+    /// floor ring contracting onto the feet and re-opening, 1.0 s.
+    KissOfTheSpider,
+    /// The Dragonspine Trophy's haste: Blessing of Might's
+    /// `blessingofstrength_base.m2` (kit 146), a fire ring at the feet, a
+    /// strength glyph over the head, a rising starburst and motes, 1.9 s.
+    Dragonspine,
+}
+
+impl TrinketOneShotKind {
+    /// Every one-shot, in declaration order.
+    pub const ALL: [TrinketOneShotKind; 4] = [
+        TrinketOneShotKind::Talisman,
+        TrinketOneShotKind::Earthstrike,
+        TrinketOneShotKind::KissOfTheSpider,
+        TrinketOneShotKind::Dragonspine,
+    ];
+
+    /// The name of the buff that plays it: its item's name.
+    pub fn aura_name(self) -> &'static str {
+        match self {
+            TrinketOneShotKind::Talisman => TALISMAN_OF_EPHEMERAL_POWER_AURA,
+            TrinketOneShotKind::Earthstrike => EARTHSTRIKE_AURA,
+            TrinketOneShotKind::KissOfTheSpider => KISS_OF_THE_SPIDER_AURA,
+            TrinketOneShotKind::Dragonspine => DRAGONSPINE_TROPHY_AURA,
+        }
+    }
+
+    /// The type of the buff that plays it.
+    pub fn aura_type(self) -> AuraType {
+        match self {
+            TrinketOneShotKind::Talisman => AuraType::SpellPowerIncrease,
+            TrinketOneShotKind::Earthstrike => AuraType::AttackPowerIncrease,
+            TrinketOneShotKind::KissOfTheSpider | TrinketOneShotKind::Dragonspine => {
+                AuraType::AttackSpeedIncrease
+            }
+        }
+    }
+
+    /// The one-shot an aura of `aura_type` named `name` plays, or `None`. The
+    /// one predicate the spawn, the band's routing and the lands-silently
+    /// audit ask.
+    pub fn for_aura(aura_type: AuraType, name: &str) -> Option<TrinketOneShotKind> {
+        TrinketOneShotKind::ALL
+            .into_iter()
+            .find(|kind| kind.aura_type() == aura_type && kind.aura_name() == name)
+    }
+}
+
 /// What a heal-over-time aura draws — the ONE place a HoT meets its visual,
 /// routed by the aura's RON name the way `DotStateVisual::for_dot` routes a
 /// DoT. [`HealImpact::kind_for_hot_tick`] (the tick site) and the
@@ -2467,6 +2554,20 @@ pub enum AuraApplyOwner {
     /// Owned per aura NAME, because its type (`DamageTakenIncrease`) is the
     /// damage pipeline's, which any other user meets on the band.
     BleedSpray,
+    /// The trinket one-shots (AS-433): Talisman of Ephemeral Power's runes,
+    /// Earthstrike's wolf glyph, Kiss of the Spider's ring and the Dragonspine
+    /// Trophy's fire, each played as its buff lands
+    /// (`trinket_oneshots.rs`). Owned per aura NAME
+    /// ([`TrinketOneShotKind::for_aura`]), because their types are shared with
+    /// buffs that keep the band.
+    TrinketOneShot,
+    /// An aura whose whole visual is its buff-bar icon: nothing in the world,
+    /// not even the band. Darkmoon Card: Blue Dragon's proc
+    /// ([`is_blue_dragon`]), by the user's AS-338 ruling ("icon only";
+    /// `docs/design/2026-10-29-trinket-effects-client-data.md`, *Rulings*).
+    /// Owned per aura NAME, because its type (`ManaRegenIncrease`) is shared
+    /// with buffs that keep the band.
+    IconOnly,
 }
 
 impl AuraApplyRoute {
@@ -2480,8 +2581,10 @@ impl AuraApplyRoute {
     /// ([`POWER_INFUSION_AURA`]), Pain Suppression by its shell
     /// ([`PAIN_SUPPRESSION_AURA`]), Priest Silence by its breath
     /// ([`SILENCE_AURA`]), Expose Armor by its crest
-    /// ([`EXPOSE_ARMOR_AURA`]) and Hemorrhage by its strike's bleed spray
-    /// ([`HEMORRHAGE_AURA`]); every other aura routes by its type
+    /// ([`EXPOSE_ARMOR_AURA`]), Hemorrhage by its strike's bleed spray
+    /// ([`HEMORRHAGE_AURA`]), the four trinket buffs by their one-shots
+    /// ([`TrinketOneShotKind::for_aura`]) and Blue Dragon's proc by its icon
+    /// alone ([`is_blue_dragon`]); every other aura routes by its type
     /// ([`Self::for_aura`]). The renderers ask this — the band, and the
     /// Repentance swirl to find its incapacitate.
     pub fn for_instance(aura_type: AuraType, name: &str) -> Self {
@@ -2507,6 +2610,10 @@ impl AuraApplyRoute {
             AuraApplyRoute::Owned(AuraApplyOwner::ExposeArmorCrest)
         } else if is_hemorrhage(aura_type, name) {
             AuraApplyRoute::Owned(AuraApplyOwner::BleedSpray)
+        } else if TrinketOneShotKind::for_aura(aura_type, name).is_some() {
+            AuraApplyRoute::Owned(AuraApplyOwner::TrinketOneShot)
+        } else if is_blue_dragon(aura_type, name) {
+            AuraApplyRoute::Owned(AuraApplyOwner::IconOnly)
         } else {
             Self::for_aura(aura_type)
         }
