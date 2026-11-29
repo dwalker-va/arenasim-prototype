@@ -527,6 +527,10 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
+        Self::with_tick(TICK)
+    }
+
+    fn with_tick(tick: Duration) -> Self {
         let mut app = App::new();
         app.add_plugins((
             MinimalPlugins,
@@ -536,7 +540,7 @@ impl Harness {
         app.init_asset::<Mesh>();
         app.init_asset::<StandardMaterial>();
         app.init_asset::<Image>();
-        app.insert_resource(TimeUpdateStrategy::ManualDuration(TICK));
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(tick));
         app.init_resource::<Motion>();
         app.add_systems(
             Update,
@@ -795,55 +799,168 @@ fn the_crescents_are_blended_at_the_shared_crescent_level() {
     }
 }
 
+/// The fan's roll: crescent `i` lies tangent to the ring, plus Cheap Shot's
+/// roll step.
+const ROLL_STEP: f32 = 0.40;
+
 /// With a camera, every crescent stands on its true point's view ray at or in
-/// front of the body's nearest point, scaled so it covers the same pixels: the
-/// halo behind the head is drawn over the body, not buried by it. Control: the
+/// front of the body's nearest point, scaled so it covers the same pixels, and
+/// faces the camera at its roll: the halo behind the head is drawn over the
+/// body, not buried by it. Each frame the drawn body moves (a bob, a step, a
+/// lift), and each crescent is checked against THIS frame's body. Control: the
 /// same frames with no camera stand each at its true point, at the animator's
 /// scale.
-#[test]
-fn the_halo_is_held_in_front_of_the_body() {
-    let eye = WEARER_AT + Vec3::new(0.0, 14.0, 16.0);
+fn held_in_front(label: &str, eye_offset: Vec3, lift: f32) {
+    let eye = WEARER_AT + eye_offset;
     let mut held = Harness::new();
     held.camera(eye);
+    let cam_rot = Transform::from_translation(eye)
+        .looking_at(WEARER_AT + Vec3::Y, Vec3::Y)
+        .rotation;
     let mut free = Harness::new();
     for h in [&mut held, &mut free] {
-        h.app.world_mut().resource_mut::<Motion>().body = Vec3::new(0.0, 0.3, 0.0);
         h.hand_of_justice();
     }
-    // Into the second stroke: every crescent is showing.
-    for _ in 0..12 {
-        held.tick();
-        free.tick();
-    }
-    let root = held.drawn_root();
-    let forward = (WEARER_AT + Vec3::Y - eye).normalize();
-    let nearest = [
-        root - Vec3::Y * BODY_HALF_SEGMENT,
-        root + Vec3::Y * BODY_HALF_SEGMENT,
-    ]
-    .iter()
-    .map(|p| (*p - eye).dot(forward))
-    .fold(f32::INFINITY, f32::min)
-        - BODY_RADIUS
-        - HOLD_CLEARANCE;
-    let (h_cs, f_cs) = (held.crescents(), free.crescents());
     let mut moved = 0;
-    for (i, ((_, _, h), (_, _, f))) in h_cs.iter().zip(f_cs.iter()).enumerate() {
-        let truly = root + halo_offset(i);
-        assert_vec(&format!("free crescent {i}"), f.translation, truly);
-        assert!(f.scale.x > 0.0, "crescent {i} is not showing yet");
-        let depth = (h.translation - eye).dot(forward);
-        assert!(depth <= nearest + 1e-4, "crescent {i} is behind the body");
-        // On its own view ray, scaled by the same ratio.
-        let ray = (truly - eye).normalize();
-        assert!((h.translation - eye).normalize().distance(ray) < 1e-4);
-        let k = (h.translation - eye).length() / (truly - eye).length();
-        assert!((h.scale.x / f.scale.x - k).abs() < 1e-4, "crescent {i}");
-        if k < 0.999 {
-            moved += 1;
+    for frame in 0..20 {
+        let body = Vec3::new(
+            0.1 * (frame as f32 * 0.9).cos(),
+            lift + 0.25 * (frame as f32 * 1.3).sin(),
+            0.15 * (frame as f32 * 0.5).sin(),
+        );
+        for h in [&mut held, &mut free] {
+            h.app.world_mut().resource_mut::<Motion>().body = body;
+            h.tick();
+        }
+        // From the second stroke on, every crescent is showing.
+        if frame < 10 {
+            continue;
+        }
+        let root = held.drawn_root();
+        let forward = (WEARER_AT + Vec3::Y - eye).normalize();
+        let nearest = [
+            root - Vec3::Y * BODY_HALF_SEGMENT,
+            root + Vec3::Y * BODY_HALF_SEGMENT,
+        ]
+        .iter()
+        .map(|p| (*p - eye).dot(forward))
+        .fold(f32::INFINITY, f32::min)
+            - BODY_RADIUS
+            - HOLD_CLEARANCE;
+        let (h_cs, f_cs) = (held.crescents(), free.crescents());
+        assert_eq!(h_cs.len(), COUNT, "{label}");
+        for (i, ((_, _, h), (_, _, f))) in h_cs.iter().zip(f_cs.iter()).enumerate() {
+            let at = format!("{label}, frame {frame}, crescent {i}");
+            let truly = root + halo_offset(i);
+            assert_vec(&format!("{at} (no camera)"), f.translation, truly);
+            assert!(f.scale.x > 0.0, "{at} is not showing yet");
+            let depth = (h.translation - eye).dot(forward);
+            assert!(depth <= nearest + 1e-4, "{at} is behind the body");
+            // On its own view ray, scaled by the same ratio.
+            let ray = (truly - eye).normalize();
+            assert!(
+                (h.translation - eye).normalize().distance(ray) < 1e-4,
+                "{at}"
+            );
+            let k = (h.translation - eye).length() / (truly - eye).length();
+            assert!((h.scale.x / f.scale.x - k).abs() < 1e-4, "{at}");
+            if k < 0.999 {
+                moved += 1;
+            }
+            // It faces the camera, rolled about the view axis by its own roll.
+            let roll = i as f32 / COUNT as f32 * TAU + ROLL_STEP;
+            let want = cam_rot * Quat::from_rotation_z(roll);
+            assert!(
+                (h.rotation * Vec3::Z).distance(cam_rot * Vec3::Z) < 1e-5,
+                "{at} does not face the camera"
+            );
+            assert!(
+                (h.rotation * Vec3::X).distance(want * Vec3::X) < 1e-5,
+                "{at} is rolled wrong"
+            );
         }
     }
-    assert!(moved > 0, "no crescent stood behind the body to hold");
+    assert!(
+        moved > 0,
+        "{label}: no crescent stood behind the body to hold"
+    );
+}
+
+/// At the match camera: 64 yd off, pitched about 50 degrees down.
+#[test]
+fn the_halo_is_held_in_front_of_the_body_at_the_match_camera() {
+    held_in_front("match camera", Vec3::new(0.0, 49.0, 41.0), 0.0);
+}
+
+/// At a low pitch, from the side.
+#[test]
+fn the_halo_is_held_in_front_of_the_body_at_a_low_pitch() {
+    held_in_front("low pitch", Vec3::new(28.0, 6.0, 9.0), 0.0);
+}
+
+/// Zoomed in near.
+#[test]
+fn the_halo_is_held_in_front_of_the_body_up_close() {
+    held_in_front("near zoom", Vec3::new(-4.0, 7.0, 8.0), 0.0);
+}
+
+/// On a body lifted 1.5 yd (a Cyclone's lift): the halo rides the drawn body,
+/// not the root left on the ground.
+#[test]
+fn the_halo_rides_a_lifted_body() {
+    held_in_front("lifted", Vec3::new(0.0, 14.0, 16.0), 1.5);
+}
+
+/// The fan lasts its seconds at any frame rate: at 8, 16 and 33 ms a frame,
+/// each crescent shows from its stagger to its stagger plus 0.42 s on an
+/// independent clock (frames × dt), and the last is gone by 0.57 s.
+#[test]
+fn the_fan_keeps_its_timing_at_any_frame_rate() {
+    for ms in [8u64, 16, 33] {
+        let dt = ms as f32 / 1000.0;
+        let mut h = Harness::with_tick(Duration::from_millis(ms));
+        h.hand_of_justice();
+        let mut frames = 0u32;
+        loop {
+            h.tick();
+            frames += 1;
+            let t = frames as f32 * dt;
+            let cs = h.crescents();
+            if cs.is_empty() {
+                break;
+            }
+            for (i, (_, _, tr)) in cs.iter().enumerate() {
+                let from = STAGGER * i as f32;
+                if (t - from).abs() < 1e-3 {
+                    continue;
+                }
+                assert_eq!(
+                    tr.scale.x > 0.0,
+                    t > from,
+                    "{ms} ms: crescent {i} at {t:.3} s"
+                );
+            }
+        }
+        let last = 3.0 * STAGGER + LIFETIME;
+        let shown = (frames - 1) as f32 * dt;
+        assert!(
+            shown < last + 1e-4 && shown > last - dt - 1e-4,
+            "{ms} ms: the fan showed {shown:.3} s, not {last} s"
+        );
+    }
+}
+
+/// Every crescent is tagged for the match, so the match's cleanup takes it.
+#[test]
+fn the_crescents_are_tagged_for_the_match() {
+    let mut h = Harness::new();
+    h.hand_of_justice();
+    h.tick();
+    let mut q = h
+        .app
+        .world_mut()
+        .query_filtered::<(), (With<CrescentFlare>, With<PlayMatchEntity>)>();
+    assert_eq!(q.iter(h.app.world()).count(), COUNT);
 }
 
 /// A swing with no extra-swing marker, and a totem's marked swing, draw no
