@@ -1036,15 +1036,11 @@ impl Plugin for StatesPlugin {
                 // The Medallion's gold ribbon, on its wearer's drawn body
                 // (`dispel_ribbon.rs`, AS-432).
                 play_match::place_medallion_ribbons,
+                // Hand of Justice's crescents, on the wearer's drawn body
+                // (`hand_of_justice.rs`, AS-434).
+                play_match::place_anchored_crescents,
             )
                 .in_set(play_match::BodyPlacement),
-        )
-        // Hand of Justice's crescents, on the wearer's drawn body
-        // (`hand_of_justice.rs`, AS-434). Its own call: the tuple above is at
-        // Bevy's 20-item limit.
-        .add_systems(
-            PostUpdate,
-            play_match::place_anchored_crescents.in_set(play_match::BodyPlacement),
         )
         // The one sheep rule for DoT states (`dot_state.rs`): hidden on a
         // polymorphed victim, after every system that spawns one.
