@@ -891,6 +891,99 @@ fn the_particles_stay_where_they_were_born() {
     );
 }
 
+/// A Priest running and turning while its rendered body bobs, sways and
+/// pitches: every particle is born at its hand AS THE
+/// BODY IS DRAWN, the socket on the body's propagated pose (`caster * body *
+/// SOCKET`) at the frame ends either side of its birth, taken straight
+/// across the frame between them. A ring stands on that point; a lick stands
+/// over it, risen straight up. Read inside the kit and in its tail.
+#[test]
+fn each_particle_is_born_at_the_hand_as_the_body_is_drawn() {
+    let mut h = Harness::at_16ms();
+    let (priest, body) = h.priest(Vec3::new(-6.0, 1.0, 0.0));
+    h.fire(priest, AbilityType::ShadowWordPain);
+    // The drawn hands at the end of frame n (index n; frame 0 is the cast).
+    let mut drawn: Vec<[Vec3; 2]> = vec![[Vec3::ZERO; 2]];
+    let mut off_the_root = 0.0f32;
+    let mut off_unpitched = 0.0f32;
+    let mut checked = [0usize; 2];
+    for n in 1..=frames_for(1.056, h.dt) {
+        let t = n as f32 * h.dt;
+        let caster = Transform::from_xyz(-6.0 + 7.0 * t, 1.0, 0.5 * t)
+            .with_rotation(Quat::from_rotation_y(0.8 * t));
+        *h.app.world_mut().get_mut::<Transform>(priest).unwrap() = caster;
+        // The walk's bob and sway, and a torso pitch (a lean, as the cast
+        // posture and the body lean write it).
+        *h.app.world_mut().get_mut::<Transform>(body).unwrap() =
+            Transform::from_xyz(0.08 * (7.0 * t).sin(), 0.12 * (9.0 * t).sin(), 0.0)
+                .with_rotation(Quat::from_rotation_x(-0.3 * (5.0 * t).sin()));
+        h.tick(1);
+        let pose = *h.app.world().get::<GlobalTransform>(body).unwrap();
+        let local = *h.app.world().get::<Transform>(body).unwrap();
+        let mut hands = [Vec3::ZERO; 2];
+        for (i, side) in [-1.0f32, 1.0].into_iter().enumerate() {
+            let socket = Vec3::new(SOCKET.x * side, SOCKET.y, SOCKET.z);
+            hands[i] = pose.transform_point(socket);
+            off_the_root = off_the_root.max(hands[i].distance(caster.transform_point(socket)));
+            let unpitched = caster.transform_point(local.translation + socket);
+            off_unpitched = off_unpitched.max(hands[i].distance(unpitched));
+        }
+        drawn.push(hands);
+        if n == 1 {
+            // The first frame has no hand before it: born where it is drawn.
+            drawn[0] = hands;
+        }
+
+        if n != frames_for(0.528, h.dt) && n != frames_for(1.056, h.dt) {
+            continue;
+        }
+        let rigs = h.rigs();
+        assert_eq!(rigs.len(), 2, "{t} s: both hands");
+        for m in h.motes() {
+            let rig = rigs.iter().find(|r| r.entity == m.rig).unwrap();
+            let side = usize::from(rig.side > 0.0);
+            let born = t - m.age;
+            let k = ((born / h.dt).ceil() as usize).clamp(1, n as usize);
+            let frac = ((born - (k - 1) as f32 * h.dt) / h.dt).clamp(0.0, 1.0);
+            let want = drawn[k - 1][side].lerp(drawn[k][side], frac);
+            let at = m.global.translation();
+            let e = &EMITTERS[m.emitter];
+            if e.speed == 0.0 {
+                assert!(
+                    at.distance(want) < 1e-3,
+                    "{t} s: a ring born {born:.3} s in at {at}; the drawn hand was at {want}"
+                );
+            } else {
+                let rise = at - want;
+                assert!(
+                    rise.x.abs() < 1e-3 && rise.z.abs() < 1e-3,
+                    "{t} s: a lick born {born:.3} s in stands {rise} off the drawn hand"
+                );
+                let v = rise.y / m.age.max(1e-6);
+                assert!(
+                    m.age < 0.05 || (v >= e.speed * 0.65 - 1e-3 && v <= e.speed * 1.35 + 1e-3),
+                    "{t} s: a lick rises at {v} yd/s from the drawn hand"
+                );
+            }
+            checked[side] += 1;
+        }
+    }
+    // Not vacuous: the drawn hand left both the sim root's socket and the
+    // unpitched body's by far more than the tolerance, and both hands drew.
+    assert!(
+        off_the_root > 0.05,
+        "the body moved off the root by {off_the_root}"
+    );
+    assert!(
+        off_unpitched > 0.02,
+        "the pitch moved the hand by {off_unpitched}"
+    );
+    assert!(
+        checked.iter().all(|c| *c > 20),
+        "particles checked per hand: {checked:?}"
+    );
+}
+
 // ── frame-rate independence ────────────────────────────────────────────────
 
 /// At 8, 16 and 33 ms frames the same flash, cast on the run, draws the
