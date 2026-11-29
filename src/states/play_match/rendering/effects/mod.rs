@@ -72,6 +72,8 @@ mod medallion;
 pub use medallion::*;
 mod hand_of_justice;
 pub use hand_of_justice::*;
+mod trinket_oneshots;
+pub use trinket_oneshots::*;
 mod windfury;
 pub use windfury::*;
 mod scream;
