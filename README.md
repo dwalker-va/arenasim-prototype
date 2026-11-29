@@ -194,7 +194,7 @@ src/
       map_geometry.rs, map_config.rs       # LoS, obstacles, tangent steering
       rendering/                           # graphical-only: HUD, effects, combat log
       systems.rs                           # shared headless+graphical system registration
-assets/config/                             # abilities, items, loadouts, characters, maps, movement (RON)
+assets/config/                             # abilities, items, loadouts, talents, maps, movement, banter (RON)
 ```
 
 ## Documentation

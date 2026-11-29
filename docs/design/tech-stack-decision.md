@@ -94,7 +94,6 @@ arenasim-prototype/
 │   ├── audio/                # Sound effects, music
 │   ├── fonts/                # UI fonts
 │   └── config/               # RON configuration files
-│       ├── characters.ron    # Character definitions
 │       ├── abilities.ron     # Ability data
 │       └── maps.ron          # Map configurations
 └── docs/design/              # Design documentation
