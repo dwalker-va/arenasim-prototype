@@ -244,7 +244,8 @@ pub fn combat_auto_attack(
     let no_auras: Vec<Aura> = Vec::new();
 
     // Collect attacks that will happen this frame (attacker, target, damage,
-    // Heroic Strike bonus, crit, the hand that swung, what the swing IS).
+    // Heroic Strike bonus, crit, the hand that swung, what the swing IS, and
+    // what granted it when it is an extra swing).
     // The kind rides with each swing rather than being looked up per attacker:
     // a Hunter looses Auto Shots AND swings its melee weapons, so the one
     // attacker has two kinds of swing.
@@ -517,6 +518,7 @@ pub fn combat_auto_attack(
                                 is_crit,
                                 WeaponHand::Main,
                                 swing_kind,
+                                None,
                             ));
 
                             // The swing's one extra attack, if a proc grants
@@ -613,6 +615,7 @@ pub fn combat_auto_attack(
                                 WeaponHand::Off,
                                 // An off-hand weapon is always swung.
                                 AutoAttackKind::Melee,
+                                None,
                             ));
 
                             // An off-hand hit rolls an extra-swing trinket
@@ -695,7 +698,9 @@ pub fn combat_auto_attack(
 
     // What the frame's hits set off on other units, spawned once they land.
     let mut follow_ups = DamageFollowUps::default();
-    for (attacker_entity, target_entity, damage, has_bonus, is_crit, hand, swing_kind) in attacks {
+    for (attacker_entity, target_entity, damage, has_bonus, is_crit, hand, swing_kind, extra) in
+        attacks
+    {
         // If any attack to this target crits, mark the FCT as crit
         crit_per_target
             .entry(target_entity)
@@ -894,6 +899,13 @@ pub fn combat_auto_attack(
                     // on the same marker, so no extra entity is spawned.
                     if has_bonus {
                         swing.insert(HeroicStrikeSwing);
+                    }
+                    // An extra swing, keyed on what granted it: the graphical
+                    // layer draws the source's own visual on the swing that
+                    // LANDED (Hand of Justice's crescents, AS-434). Also a
+                    // component on the same marker.
+                    if let Some(source) = extra {
+                        swing.insert(ExtraSwingLanded(source));
                     }
                 }
 
@@ -1636,8 +1648,8 @@ impl ExtraSwingSource {
     /// Whether this extra swing spawns [`WindfuryTornado`]. Only the totem's
     /// does: the funnel is Windfury Attack's own client visual and reads as a
     /// Windfury Totem proc — a Shaman-team signal a trinket must not send.
-    /// Hand of Justice's own visual (the client's Cheap Shot crescents) is
-    /// AS-434; until then its swing draws only the ordinary swing.
+    /// A trinket's swing draws the client's Cheap Shot crescents instead, on
+    /// the swing that lands ([`ExtraSwingLanded`]; AS-434).
     pub fn spawns_windfury_tornado(self) -> bool {
         match self {
             ExtraSwingSource::WindfuryTotem => true,
@@ -1663,8 +1675,18 @@ struct ExtraSwingWeapon {
 }
 
 /// One queued attack: (attacker, target, damage, Heroic Strike bonus, crit,
-/// hand, kind) — the shape `combat_auto_attack` collects.
-type QueuedAttack = (Entity, Entity, f32, bool, bool, WeaponHand, AutoAttackKind);
+/// hand, kind, and the source of an extra swing — `None` for a swing its own
+/// timer fired) — the shape `combat_auto_attack` collects.
+type QueuedAttack = (
+    Entity,
+    Entity,
+    f32,
+    bool,
+    bool,
+    WeaponHand,
+    AutoAttackKind,
+    Option<ExtraSwingSource>,
+);
 
 /// An extra swing a proc granted. `None` inside when the target avoided it:
 /// the proc fired all the same, and still spends the swing's one extra
@@ -1753,6 +1775,7 @@ fn queue_extra_swing(
         is_crit,
         WeaponHand::Main,
         weapon.kind,
+        Some(source),
     )))
 }
 
