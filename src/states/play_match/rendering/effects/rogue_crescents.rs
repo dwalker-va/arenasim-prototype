@@ -375,12 +375,14 @@ fn crescent_material(rung: Handle<Image>, color: Color) -> StandardMaterial {
     }
 }
 
-/// Spawns one ability's crescent fan.
+/// Spawns one ability's crescent fan, and returns each crescent's entity with
+/// the world point it was planted at.
 ///
 /// `caster_pos` and `aim` are world positions; the fan is planted between them,
 /// which is where the source sweeps its crescents ("across the front of the
 /// caster"). With no target — not a case either rogue stun has — the fan falls
-/// back to the caster's own facing-agnostic +Z.
+/// back to the caster's own facing-agnostic +Z, and a halo stands over the
+/// caster (Hand of Justice's crescents, `hand_of_justice.rs`).
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_crescent_fan(
     commands: &mut Commands,
@@ -391,7 +393,7 @@ pub fn spawn_crescent_fan(
     spec: CrescentSpec,
     caster_pos: Vec3,
     aim: Option<Vec3>,
-) {
+) -> Vec<(Entity, Vec3)> {
     let ladder = ladder
         .get_or_insert_with(|| build_crescent_ladder(images))
         .clone();
@@ -419,6 +421,7 @@ pub fn spawn_crescent_fan(
     // version — produced a rosette clumped to one side of the body instead.
     let across = Vec3::Y.cross(forward).normalize_or_zero();
 
+    let mut planted = Vec::with_capacity(spec.count as usize);
     for i in 0..spec.count {
         // -0.5 .. +0.5 over the fan, or 0 for a single crescent.
         let t = if spec.count > 1 {
@@ -458,7 +461,7 @@ pub fn spawn_crescent_fan(
             ladder.0[rung].clone(),
             crescent_track_color(spec.color, spec.color_mid, spec.color_end, 0.0, alpha),
         ));
-        commands.spawn((
+        let crescent = commands.spawn((
             Mesh3d(mesh.clone()),
             MeshMaterial3d(material),
             Transform::from_translation(origin).with_scale(Vec3::splat(spec.size)),
@@ -477,7 +480,9 @@ pub fn spawn_crescent_fan(
             },
             PlayMatchEntity,
         ));
+        planted.push((crescent.id(), origin));
     }
+    planted
 }
 
 /// Billboards, pops and fades every live crescent.
