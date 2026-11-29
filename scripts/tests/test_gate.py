@@ -1138,6 +1138,65 @@ class VerifyBase(GateCase):
         self.assertHas(r, "pass --base")
 
 
+class BuildEnvironment(GateCase):
+    """The environment a build sees besides the tree is part of the record."""
+
+    def setenv(self, key, value):
+        saved = os.environ.get(key)
+        os.environ[key] = value
+        self.addCleanup(lambda: os.environ.pop(key, None) if saved is None
+                        else os.environ.__setitem__(key, saved))
+
+    def setUp(self):
+        super().setUp()
+        for k in list(os.environ):  # start from a clean build environment
+            if k in gate.BUILD_ENV_VARS or k.startswith(gate.BUILD_ENV_PREFIXES):
+                self.setenv(k, os.environ[k])
+                del os.environ[k]
+        self.setenv("CARGO_HOME", os.path.join(self.tmp, "cargo-home"))
+
+    def test_rustflags_change_the_key(self):
+        self.run_green()
+        self.setenv("RUSTFLAGS", "-C target-cpu=native")
+        r = self.gate("verify")
+        self.assertEqual(r.code, 1, r)
+        self.assertHas(r, "build environment mismatch")
+        self.assertHas(r, "RUSTFLAGS None -> '-C target-cpu=native'")
+        self.world.calls.clear()
+        self.run_green()
+        self.assertIn("fmt", self.world.cargo_steps())
+        self.assertEqual(self.gate("verify").code, 0)
+
+    def test_a_cargo_config_in_a_parent_changes_the_key(self):
+        self.run_green()
+        self.write(".cargo/config.toml", "[build]\nrustflags = ['-Dwarnings']\n", repo=self.tmp)
+        r = self.gate("verify")
+        self.assertEqual(r.code, 1, r)
+        self.assertHas(r, "cargo config none -> %s" % os.path.realpath(
+            os.path.join(self.tmp, ".cargo", "config.toml")))
+
+    def test_a_cargo_home_config_changes_the_key(self):
+        self.run_green()
+        self.write("config.toml", "[net]\noffline = true\n", repo=os.path.join(self.tmp, "cargo-home"))
+        r = self.gate("verify")
+        self.assertEqual(r.code, 1, r)
+        self.assertHas(r, "cargo config")
+
+    def test_a_target_dir_is_not_build_environment(self):
+        self.run_green()
+        self.setenv("CARGO_TARGET_DIR", os.path.join(self.tmp, "elsewhere"))
+        self.setenv("CARGO_BUILD_TARGET_DIR", os.path.join(self.tmp, "elsewhere"))
+        r = self.gate("verify")
+        self.assertEqual(r.code, 0, r)
+
+    def test_a_profile_variable_changes_the_key(self):
+        self.run_green()
+        self.setenv("CARGO_PROFILE_RELEASE_LTO", "true")
+        r = self.gate("verify")
+        self.assertEqual(r.code, 1, r)
+        self.assertHas(r, "CARGO_PROFILE_RELEASE_LTO")
+
+
 class RealRunner(ScriptTestCase):
     """The one real `Runner`, on local processes only (`sh`, `sleep`): its
     kill on a budget cut, its pidfile, and the signal path that ends the

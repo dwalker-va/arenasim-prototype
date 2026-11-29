@@ -41,8 +41,9 @@ own `CARGO_TARGET_DIR`, never in the caller's tree. It is kept between runs so
 cargo builds there incrementally, and is cleaned of everything but `target/`
 before each one.
 
-**Resumable.** A step already green for this tree, under this toolchain and
-lock, is skipped unless `--force`. A run stops before a step it expects to
+**Resumable.** A step already green for this tree, under this toolchain,
+lock and build environment (`build_env`: the build-affecting variables and
+every cargo config file cargo would read), is skipped unless `--force`. A run stops before a step it expects to
 overrun its time budget (`--budget`, 540 s by default so one call fits a
 600 s tool limit), kills one that does, and exits 3: run it again and it
 carries on. Integration targets are recorded one by one, so a cut chunk keeps
@@ -555,13 +556,75 @@ def lock_hash(repo_path):
     return file_sha256(p) if os.path.exists(p) else None
 
 
-def step_current(st, tc, lock):
-    """Is this recorded step green under the toolchain and lock in force now?"""
+# Environment that changes what cargo builds or how clippy reads it. Paths
+# only (CARGO_TARGET_DIR, CARGO_BUILD_TARGET_DIR) are not: a materialised run
+# sets its own, and the output does not depend on where it is written.
+BUILD_ENV_VARS = (
+    "RUSTFLAGS", "RUSTDOCFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_ENCODED_RUSTDOCFLAGS",
+    "RUSTC", "RUSTDOC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
+)
+BUILD_ENV_PREFIXES = ("CARGO_BUILD_", "CARGO_PROFILE_", "CARGO_TARGET_", "CARGO_UNSTABLE_")
+NOT_BUILD_ENV = ("CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR")
+
+
+def build_env(repo_path, env=None):
+    """(fingerprint, detail) of the environment a build sees besides the tree.
+
+    The detail is the build-affecting variables and every cargo config file
+    cargo would read for this checkout: `.cargo/config[.toml]` in it and in
+    each parent, then `$CARGO_HOME`'s. Files count by CONTENT, nearest first,
+    so two checkouts reading the same configs agree.
+    """
+    env = os.environ if env is None else env
+    vars_ = {k: v for k, v in sorted(env.items())
+             if (k in BUILD_ENV_VARS or k.startswith(BUILD_ENV_PREFIXES)) and k not in NOT_BUILD_ENV}
+    found, seen = [], set()
+    d = os.path.abspath(repo_path)
+    dirs = []
+    while True:
+        dirs.append(os.path.join(d, ".cargo"))
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
+    dirs.append(env.get("CARGO_HOME") or os.path.join(os.path.expanduser("~"), ".cargo"))
+    for c in dirs:
+        for name in ("config.toml", "config"):
+            f = os.path.realpath(os.path.join(c, name))
+            if os.path.isfile(f) and f not in seen:
+                seen.add(f)
+                found.append({"path": f, "sha256": file_sha256(f)})
+    detail = {"vars": vars_, "configs": found}
+    key = json.dumps({"vars": vars_, "configs": [c["sha256"] for c in found]}, sort_keys=True)
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16], detail
+
+
+def env_difference(before, now):
+    """What differs between two build_env details, in a few words."""
+    if before is None:
+        return "the record does not say what it was"
+    parts = []
+    for k in sorted(set(before["vars"]) | set(now["vars"])):
+        a, b = before["vars"].get(k), now["vars"].get(k)
+        if a != b:
+            parts.append("%s %r -> %r" % (k, a, b))
+    a = [(c["path"], c["sha256"][:8]) for c in before["configs"]]
+    b = [(c["path"], c["sha256"][:8]) for c in now["configs"]]
+    if [h for _, h in a] != [h for _, h in b]:
+        parts.append("cargo config %s -> %s" % (
+            ", ".join(p for p, _ in a) or "none", ", ".join(p for p, _ in b) or "none"))
+    return "; ".join(parts) or "no difference"
+
+
+def step_current(st, tc, lock, env):
+    """Is this recorded step green under the toolchain, lock and build
+    environment in force now?"""
     return (
         st is not None
         and st.get("status") == "pass"
         and st.get("toolchain") == tc
         and st.get("lock") == lock
+        and st.get("env") == env
     )
 
 
@@ -890,7 +953,8 @@ def run_in(args, runner, repo, store, started, provenance):
     ctx.head = head
     tc = toolchain(runner, repo.path, repo.env)
     lock = lock_hash(repo.path)
-    ctx.tc, ctx.lock = tc, lock
+    envfp, envdetail = build_env(repo.path, repo.env)
+    ctx.tc, ctx.lock, ctx.envfp = tc, lock, envfp
     target_dir, src_targets = cargo_metadata(runner, repo.path, repo.env)
     names = sorted(src_targets)
     src_to_name = {v: k for k, v in src_targets.items()}
@@ -900,6 +964,7 @@ def run_in(args, runner, repo, store, started, provenance):
         if head not in rec["commits"]:
             rec["commits"].append(head)
         rec["test_targets"] = names
+        rec.setdefault("build_envs", {})[envfp] = envdetail
         if provenance:
             src = {k: v for k, v in provenance.items() if k in ("head", "merged_with", "ref_sha", "tree_arg")}
             if src not in rec.setdefault("sources", []):
@@ -920,7 +985,7 @@ def run_in(args, runner, repo, store, started, provenance):
     blocked = set()  # steps a failed prerequisite makes pointless
 
     def green(name):
-        return not args.force and step_current(steps.get(name), tc, lock)
+        return not args.force and step_current(steps.get(name), tc, lock, envfp)
 
     # --- the fixed steps ---------------------------------------------------
     for name, cmd in FIXED_STEPS:
@@ -951,7 +1016,7 @@ def run_in(args, runner, repo, store, started, provenance):
         ctx.record_steps({name: {
             "command": " ".join(cmd), "status": status, "duration": round(res.duration, 2),
             "summary": summary, "log": log_path, "finished": now_iso(),
-            "toolchain": tc, "lock": lock_hash(repo.path), "head": head,
+            "toolchain": tc, "lock": lock_hash(repo.path), "env": envfp, "head": head,
         }})
         if status == "pass":
             out(step_line("PASS", name, res.duration))
@@ -1002,7 +1067,7 @@ def run_in(args, runner, repo, store, started, provenance):
                     "summary": "ok" if status == "pass" else (
                         "%d failed: %s" % (len(tests), capped(tests)) if tests else reason),
                     "log": log_path, "finished": now_iso(),
-                    "toolchain": tc, "lock": lock_hash(repo.path), "head": head,
+                    "toolchain": tc, "lock": lock_hash(repo.path), "env": envfp, "head": head,
                 }
             if entries:
                 ctx.record_steps(entries)
@@ -1326,7 +1391,7 @@ def run_byte_identity(ctx, target_dir, head):
     key = hashlib.sha256(json.dumps(spec, sort_keys=True).encode("utf-8")).hexdigest()[:16]
     rec = store.load(ctx.tree) or {}
     prior = rec.get("byte_identity", {}).get(key)
-    if not args.force and step_current(prior, ctx.tc, ctx.lock):
+    if not args.force and step_current(prior, ctx.tc, ctx.lock, ctx.envfp):
         out(step_line("skip", "byte-identity", detail="green vs %s" % base[:8]))
         return "pass"
 
@@ -1455,7 +1520,7 @@ def run_byte_identity(ctx, target_dir, head):
         "count_patterns": spec["counts"], "files_compared": len(pairs),
         "diffs": diffs[:DIFFS_CAP], "diff_total": len(diffs),
         "jobs": jobs, "work": work, "duration": round(duration, 2), "finished": now_iso(),
-        "toolchain": ctx.tc, "lock": ctx.lock, "head": head, "base_built": built,
+        "toolchain": ctx.tc, "lock": ctx.lock, "env": ctx.envfp, "head": head, "base_built": built,
         "command": "gate.py run --byte-identity",
     }
     ctx.check_tree()
@@ -1509,14 +1574,14 @@ def bi_summary(e):
 # ---------------------------------------------------------------------------
 
 
-def evaluate(rec, tc, lock):
+def evaluate(rec, tc, lock, env, env_detail):
     """(problems, number of green required steps) for a record, now."""
     problems = []
     steps = rec.get("steps", {})
     required = REQUIRED_FIXED + ["test:" + n for n in rec.get("test_targets", [])]
     if not rec.get("test_targets"):
         problems.append("the record lists no test targets")
-    missing, failed, stale_tc, stale_lock = [], [], [], []
+    missing, failed, stale_tc, stale_lock, stale_env = [], [], [], [], []
     for name in required:
         st = steps.get(name)
         if st is None:
@@ -1527,6 +1592,8 @@ def evaluate(rec, tc, lock):
             stale_tc.append(name)
         elif st.get("lock") != lock:
             stale_lock.append(name)
+        elif st.get("env") != env:
+            stale_env.append(name)
     if failed:
         problems.append("failed: %s" % capped(failed, 5))
     if missing:
@@ -1536,6 +1603,10 @@ def evaluate(rec, tc, lock):
         problems.append("toolchain mismatch: recorded %r, now %r (%d steps)" % (recorded, tc, len(stale_tc)))
     if stale_lock:
         problems.append("Cargo.lock mismatch: %d steps ran under a different lock" % len(stale_lock))
+    if stale_env:
+        was = rec.get("build_envs", {}).get(steps[stale_env[0]].get("env"))
+        problems.append("build environment mismatch (%d steps): %s"
+                        % (len(stale_env), env_difference(was, env_detail)))
     return problems, len(required)
 
 
@@ -1564,11 +1635,12 @@ def cmd_verify(args, runner):
         what = "tree %s" % tree[:12]
     tc = toolchain(runner, repo.path)
     lock = repo.blob_sha256(tree, "Cargo.lock")
+    envfp, envdetail = build_env(repo.path)
     rec = store.load(tree)
     if rec is None:
         print("RED   %s: no gate record. Run scripts/gate.py run" % what)
         return EXIT_RED
-    problems, n_required = evaluate(rec, tc, lock)
+    problems, n_required = evaluate(rec, tc, lock, envfp, envdetail)
     bi = rec.get("byte_identity", {})
     chosen = None
     if args.require and "byte-identity" in args.require:
@@ -1592,7 +1664,7 @@ def cmd_verify(args, runner):
             # The latest result against the base decides; an older green one
             # does not mask a newer red one.
             last = max(cands, key=lambda e: e.get("seq", 0))
-            if step_current(last, tc, lock):
+            if step_current(last, tc, lock, envfp):
                 chosen = last
             else:
                 problems.append("byte-identity against %s not green: %s" % (base_note, bi_summary(last)))

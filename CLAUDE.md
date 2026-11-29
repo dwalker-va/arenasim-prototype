@@ -1816,7 +1816,13 @@ scripts/gate.py show [--step test:registration_audit]   # the record, or one ste
   `run` refuses a store inside a checkout that does not ignore `.gate-records/`.
 - **Re-run it until it says GREEN or RED.** Each call stops inside a 540 s
   budget (`--budget`) and exits 3 (INCOMPLETE); the next call skips every step
-  already green under the same toolchain and `Cargo.lock`. `--force` re-runs.
+  already green under the same toolchain, `Cargo.lock` and build environment.
+  `--force` re-runs.
+- **The build environment is part of the key**: `RUSTFLAGS`, `RUSTDOCFLAGS`,
+  the `RUSTC*` overrides, `CARGO_BUILD_*`, `CARGO_PROFILE_*`, `CARGO_TARGET_*`
+  and `CARGO_UNSTABLE_*` (target-dir paths excepted), and the content of
+  every `.cargo/config[.toml]` in the checkout, its parents and
+  `$CARGO_HOME`. `verify` refuses a mismatch and names what differs.
 - **Byte-identity** builds the base (`--base`; by default the `--merged-with`
   ref itself, else the merge-base of HEAD and `origin/main`) in a cached
   worktree under the store, never in yours, and
