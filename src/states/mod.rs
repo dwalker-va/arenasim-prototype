@@ -1001,6 +1001,9 @@ impl Plugin for StatesPlugin {
                 play_match::place_shield_cards,
                 // Vengeance's hands, on the spell hands (`vengeance.rs`).
                 play_match::place_vengeance_hands,
+                // The Priest's Shadow cast hands' particles, born at the
+                // spell hands (`heal_cast.rs`).
+                play_match::place_shadow_hands,
                 // Divine Protection's globe (`divine_protection.rs`).
                 play_match::place_divine_protection_globes,
                 // Shadow Dance's state (`shadow_dance.rs`).
@@ -1016,17 +1019,20 @@ impl Plugin for StatesPlugin {
                 // burst (`inner_focus.rs`, `blessed_recovery.rs`).
                 play_match::place_inner_focus,
                 play_match::place_blessed_recovery_bursts,
-                // The held particle effects.
-                play_match::place_siphon_life_glows,
-                play_match::place_aftermath_hits,
-                play_match::pose_expose_armor_crests,
-                play_match::pose_conflagrate_rings,
-                play_match::place_conflagrate_particles,
-                play_match::place_bleed_droplets,
-                play_match::place_demonology_landings,
-                play_match::place_ua_states,
-                play_match::place_mana_funnel_stars,
-                play_match::billboard_heal_impacts,
+                // The held particle effects (a tuple of their own: Bevy's
+                // system tuples stop at twenty).
+                (
+                    play_match::place_siphon_life_glows,
+                    play_match::place_aftermath_hits,
+                    play_match::pose_expose_armor_crests,
+                    play_match::pose_conflagrate_rings,
+                    play_match::place_conflagrate_particles,
+                    play_match::place_bleed_droplets,
+                    play_match::place_demonology_landings,
+                    play_match::place_ua_states,
+                    play_match::place_mana_funnel_stars,
+                    play_match::billboard_heal_impacts,
+                ),
                 // The Medallion's gold ribbon, on its wearer's drawn body
                 // (`dispel_ribbon.rs`, AS-432).
                 play_match::place_medallion_ribbons,
