@@ -184,8 +184,10 @@ impl EntryFamily {
 }
 
 /// Whether a Cast/Channel entry should aim at the dummy (offensive/relational)
-/// rather than the caster (self/friendly buff). Damage, mana burn, an interrupt,
-/// or a hostile aura mark it offensive (the target rule, KTD5).
+/// rather than the caster (self/friendly buff). Damage (base or scaled, as
+/// [`AbilityConfig::is_damage`] reads it: Crusader Strike has only a weapon
+/// coefficient), mana burn, an interrupt, or a hostile aura mark it offensive
+/// (the target rule, KTD5).
 ///
 /// The aura half delegates to [`AuraType::is_hostile_effect`], the match's own
 /// exhaustive classifier. It used to be a private `matches!` over a hand-listed
@@ -195,8 +197,8 @@ impl EntryFamily {
 /// `WeakenedSoul`, which a Priest hangs on the ALLY it shielded. Both are fixed
 /// by not having a second list — a new `AuraType` variant now has to be
 /// classified before the crate compiles.
-fn entry_targets_dummy(config: &AbilityConfig) -> bool {
-    if config.damage_base_max > 0.0 || config.mana_burn_amount > 0.0 || config.is_interrupt {
+pub fn entry_targets_dummy(config: &AbilityConfig) -> bool {
+    if config.is_damage() || config.mana_burn_amount > 0.0 || config.is_interrupt {
         return true;
     }
     match config.applies_aura.as_ref() {
@@ -2036,6 +2038,10 @@ mod tests {
         assert!(entry_targets_dummy(cfg(AbilityType::Corruption))); // DoT
         assert!(entry_targets_dummy(cfg(AbilityType::MortalStrike))); // damage
 
+        // Weapon damage with no base: aimed by its coefficient (AS-509).
+        assert_eq!(cfg(AbilityType::CrusaderStrike).damage_base_max, 0.0);
+        assert!(entry_targets_dummy(cfg(AbilityType::CrusaderStrike)));
+
         // The whole curse family, which is the aura branch's hardest case:
         // three dealt-to-an-enemy abilities carrying NO damage, so each is
         // decided purely by its aura's classification. Curse of Weakness
@@ -2056,6 +2062,31 @@ mod tests {
                 "{curse:?} must preview on the dummy, not the caster"
             );
         }
+    }
+
+    /// Every ability that deals damage previews on the dummy, however its
+    /// damage is written: a base range, a coefficient alone, or both.
+    #[test]
+    fn every_damaging_entry_previews_on_the_dummy() {
+        let defs = AbilityDefinitions::default();
+        let damaging: Vec<AbilityType> = defs
+            .iter()
+            .filter(|(_, c)| c.is_damage())
+            .map(|(a, _)| *a)
+            .collect();
+        let on_caster: Vec<&AbilityType> = damaging
+            .iter()
+            .filter(|a| !entry_targets_dummy(defs.get(a).unwrap()))
+            .collect();
+        assert!(
+            on_caster.is_empty(),
+            "previewed on the caster: {on_caster:?}"
+        );
+        // Not vacuous: a coefficient-only damage ability is among them.
+        assert!(damaging.iter().any(|a| {
+            let c = defs.get(a).unwrap();
+            c.damage_base_max == 0.0 && c.damage_coefficient > 0.0
+        }));
     }
 
     /// A cross-check on the target rule that does NOT go through the classifier
@@ -2086,8 +2117,7 @@ mod tests {
             let Some(applied) = config.applies_aura.as_ref() else {
                 continue;
             };
-            if config.damage_base_max > 0.0 || config.mana_burn_amount > 0.0 || config.is_interrupt
-            {
+            if config.is_damage() || config.mana_burn_amount > 0.0 || config.is_interrupt {
                 continue; // decided before the aura is ever consulted
             }
             if entry_targets_dummy(config) {
@@ -2139,8 +2169,7 @@ mod tests {
             // Mirror the sibling test's skips: these entries are sent to the
             // dummy by damage / mana burn / interrupt, before the aura is ever
             // consulted, so they say nothing about the classifier.
-            if config.damage_base_max > 0.0 || config.mana_burn_amount > 0.0 || config.is_interrupt
-            {
+            if config.is_damage() || config.mana_burn_amount > 0.0 || config.is_interrupt {
                 continue;
             }
             if !entry_targets_dummy(config) {
