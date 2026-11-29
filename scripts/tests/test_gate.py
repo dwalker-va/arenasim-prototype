@@ -1369,19 +1369,59 @@ class BuildEnvironment(GateCase):
         r = self.gate("verify", "--merged-with", "main", repo=wt)
         self.assertEqual(r.code, 0, r)
 
-    def test_a_record_from_a_gate_worktree_elsewhere_verifies_by_tree_only(self):
-        # A store outside the main checkout puts the gate worktree where it
-        # reads one copy, not two: its record is for THAT environment. verify
-        # --tree accepts it (it is where a run of the tree builds); a plain
-        # verify from the worktree, which reads two copies, does not.
+    def test_a_record_from_a_gate_worktree_elsewhere_does_not_verify(self):
+        # (B) A store outside the main checkout puts the gate worktree where
+        # it reads ONE copy of the tracked config; the worktree reads two.
+        # The record is for the gate worktree's environment only: RED.
         wt = self.worktree_with_tracked_config()
         self.setenv("GATE_RECORDS_DIR", os.path.join(self.tmp, "outside-store"))
         self.run_green("--tree", "HEAD", repo=wt)
-        r = self.gate("verify", "--tree", "HEAD", repo=wt)
+        for argv in (["verify", "--tree", "HEAD"], ["verify", "--merged-with", "main"], ["verify"]):
+            r = self.gate(*argv, repo=wt)
+            self.assertEqual(r.code, 1, (argv, r))
+            self.assertHas(r, "build environment mismatch")
+
+    def test_a_parent_config_only_the_caller_reads_is_not_verified(self):
+        # (A) The caller's worktree sits under a directory whose .cargo config
+        # the gate worktree never reads (it lives under the main checkout).
+        side = os.path.join(self.tmp, "side")
+        self.write(".cargo/config.toml", "[build]\nrustflags = ['--cfg', 'gate_probe']\n", repo=side)
+        wt = os.path.join(side, "wt")
+        sh_git(self.repo, "worktree", "add", "-q", "-b", "card/side", wt)
+        self.run_green("--tree", "HEAD", repo=wt)  # materialised under main: no parent config
+        for argv in (["verify", "--tree", "HEAD"], ["verify", "--merged-with", "main"]):
+            r = self.gate(*argv, repo=wt)
+            self.assertEqual(r.code, 1, (argv, r))
+            self.assertHas(r, "build environment mismatch")
+            self.assertHas(r, os.path.realpath(os.path.join(side, ".cargo", "config.toml")))
+
+    def test_a_reviewer_worktree_under_main_verifies_the_cards_merge(self):
+        # The real reviewer path: the card worktree gates its merge; a second
+        # worktree under the main checkout, on the card's head, verifies it.
+        wt = self.worktree_with_tracked_config()
+        self.write("src/lib.rs", "// the card\n", repo=wt)
+        self.commit("card", repo=wt)
+        self.run_green("--merged-with", "main", repo=wt)
+        rv = os.path.join(self.repo, ".claude", "worktrees", "reviewer")
+        sh_git(self.repo, "worktree", "add", "-q", "--detach", rv, "card/w")
+        self.world.calls.clear()
+        r = self.gate("verify", "--merged-with", "main", repo=rv)
         self.assertEqual(r.code, 0, r)
-        r = self.gate("verify", repo=wt)
-        self.assertEqual(r.code, 1, r)
-        self.assertHas(r, "cargo config")
+        self.assertEqual(self.world.cargo_steps(), [])
+
+    def test_an_ignored_config_on_the_callers_disk_counts(self):
+        # cargo reads `.cargo/config` from the disk even when git ignores it,
+        # so the in-place environment is read from the disk, not the tree;
+        # for a named tree it is added to the tree's own and fails closed.
+        self.write(".gitignore", "target/\n.gate-records/\n.cargo/config\n")
+        self.commit("ignore a local cargo config")
+        self.run_green()
+        self.write(".cargo/config", "[build]\nrustflags = ['-Dwarnings']\n")
+        self.assertEqual(sh_git(self.repo, "status", "--porcelain"), "")  # not dirt
+        for argv in (["verify"], ["verify", "--tree", "HEAD"]):
+            r = self.gate(*argv)
+            self.assertEqual(r.code, 1, (argv, r))
+            self.assertHas(r, "build environment mismatch")
 
     def bi_world(self):
         base = sh_git(self.repo, "rev-parse", "HEAD")

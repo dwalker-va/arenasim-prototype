@@ -614,6 +614,16 @@ BUILD_ENV_PREFIXES = ("CARGO_BUILD_", "CARGO_PROFILE_", "CARGO_TARGET_", "CARGO_
 NOT_BUILD_ENV = ("CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR")
 
 
+def cargo_config_in(cargo_dir):
+    """The one config cargo reads from a `.cargo/` directory, or None:
+    `config` when both exist, as cargo does, else `config.toml`."""
+    for name in ("config", "config.toml"):
+        f = os.path.join(cargo_dir, name)
+        if os.path.isfile(f):
+            return {"path": os.path.realpath(f), "sha256": file_sha256(f)}
+    return None
+
+
 def build_env(location, env=None, own=None):
     """(fingerprint, detail) of the environment a build sees besides the tree.
 
@@ -635,13 +645,7 @@ def build_env(location, env=None, own=None):
     vars_ = {k: v for k, v in sorted(env.items())
              if (k in BUILD_ENV_VARS or k.startswith(BUILD_ENV_PREFIXES)) and k not in NOT_BUILD_ENV}
 
-    def one(cargo_dir):
-        for name in ("config", "config.toml"):
-            f = os.path.join(cargo_dir, name)
-            if os.path.isfile(f):
-                return {"path": os.path.realpath(f), "sha256": file_sha256(f)}
-        return None
-
+    one = cargo_config_in
     location = os.path.abspath(location)
     found = list(own) if own is not None else [c for c in [one(os.path.join(location, ".cargo"))] if c]
     seen = {c["path"] for c in found}
@@ -1709,17 +1713,23 @@ def cmd_verify(args, runner):
         what = "tree %s" % tree[:12]
     tc = toolchain(runner, repo.path)
     lock = repo.blob_sha256(tree, "Cargo.lock")
-    # The build environments a run of this tree would see now: in place here,
-    # or -- for a tree named by --tree / --merged-with -- also materialised in
-    # the store's gate worktree. Both read the tree's own config from the tree.
+    # A record is valid only for the build environment it was made in, so the
+    # one environment accepted is the CALLER's: this checkout's config chain,
+    # every copy counted, and the keyed variables. For HEAD's own tree that is
+    # exactly what an in-place run reads, from the disk. For a tree named by
+    # --tree / --merged-with, the checkout's own config is the TREE's, plus
+    # whatever this checkout's disk holds there that differs (an ignored
+    # file, another commit's copy): counted, it can only turn a match into a
+    # mismatch, so it fails closed.
     if args.tree or args.merged_with:
         own = tree_cargo_config(repo, tree)
+        disk = cargo_config_in(os.path.join(repo.path, ".cargo"))
+        if disk and disk["sha256"] not in [c["sha256"] for c in own]:
+            own = own + [disk]
         envfp, envdetail = build_env(repo.path, own=own)
-        gate_fp, _ = build_env(os.path.join(store.path, "gate-tree"), own=own)
-        envs = {envfp, gate_fp}
     else:
         envfp, envdetail = build_env(repo.path)
-        envs = {envfp}
+    envs = {envfp}
     rec = store.load(tree)
     if rec is None:
         print("RED   %s: no gate record. Run scripts/gate.py run" % what)

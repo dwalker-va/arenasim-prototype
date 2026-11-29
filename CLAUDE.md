@@ -1823,14 +1823,17 @@ scripts/gate.py show [--step test:registration_audit]   # the record, or one ste
   `CARGO_ENCODED_RUSTFLAGS`, `CARGO_ENCODED_RUSTDOCFLAGS`, `RUSTC`, `RUSTDOC`,
   `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`, `RUSTC_BOOTSTRAP` (exactly those;
   `gate.BUILD_ENV_VARS`), every `CARGO_BUILD_*`, `CARGO_PROFILE_*`,
-  `CARGO_TARGET_*` and `CARGO_UNSTABLE_*` (target-dir paths excepted), and every cargo config COPY cargo reads (one per `.cargo/`,
+  `CARGO_TARGET_*` and `CARGO_UNSTABLE_*` (target-dir paths excepted), and
+  every cargo config COPY cargo reads (one per `.cargo/`,
   `config` before `config.toml`; the checkout's, each parent's, then
   `$CARGO_HOME`'s), in order. Copies count, not distinct contents: cargo
   concatenates arrays across them. A worktree under the main checkout reads
   its own tracked `.cargo/config.toml` and main's, as the gate worktree under
-  `.gate-records/` does; the main checkout reads one, so its records are its
-  own. `verify` refuses a mismatch and names what differs; `--tree` and
-  `--merged-with` also accept the gate worktree's environment.
+  `.gate-records/` does. **A record is valid only for the build environment it
+  was made in:** `verify` compares the caller's own environment, so records
+  cross between worktrees under the main checkout and anywhere else (the main
+  checkout itself, an outside `GATE_RECORDS_DIR`) `verify` is RED and the
+  caller runs the gate. It names what differs.
 - **Byte-identity** builds the base (`--base`; by default the `--merged-with`
   ref itself, else the merge-base of HEAD and `origin/main`) in a cached
   worktree under the store, never in yours, and
