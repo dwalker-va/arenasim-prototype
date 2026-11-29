@@ -100,7 +100,7 @@ pub fn break_end(aura: AuraType) -> BreakEnd {
         return BreakEnd::NotBroken;
     }
     let silent = |why| BreakEnd::KnownSilent {
-        card: "AS-432",
+        card: "AS-514",
         why,
     };
     match aura {

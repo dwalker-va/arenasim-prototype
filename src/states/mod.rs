@@ -767,13 +767,15 @@ impl Plugin for StatesPlugin {
         // gold ribbon and the scatter it hands the hard-CC group below. Read
         // in Phase 1, directly before `process_on_use_items` resolves the
         // use the AI queued last tick, so it sees the wearer exactly as the
-        // break does.
+        // break does — and only while that resolution runs
+        // (`combat_sim_runs`): a use queued on the deciding tick is never
+        // resolved, and is not drawn either.
         .add_systems(
             FixedUpdate,
             play_match::spawn_medallion_breaks
                 .after(play_match::process_travel_form)
                 .before(play_match::process_on_use_items)
-                .run_if(in_combat_scene),
+                .run_if(combat_sim_runs),
         )
         // Combat resolution, death, and visual effects (after core combat)
         .add_systems(

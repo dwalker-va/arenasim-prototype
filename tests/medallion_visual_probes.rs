@@ -318,6 +318,45 @@ impl Harness {
         self.app.world_mut().spawn((Camera3d::default(), cam));
     }
 
+    /// Another stunnable combatant, with a body.
+    fn other(&mut self, at: Vec3) -> Entity {
+        let unit = self
+            .app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(at),
+                Combatant::new(2, 0, CharacterClass::Rogue),
+                ActiveAuras { auras: Vec::new() },
+                PlayMatchEntity,
+            ))
+            .id();
+        let body = self
+            .app
+            .world_mut()
+            .spawn((VisualBody { rest_y: 0.0 }, Transform::default()))
+            .id();
+        self.app.world_mut().entity_mut(unit).add_child(body);
+        unit
+    }
+
+    fn put_on(&mut self, unit: Entity, a: Aura) {
+        self.app
+            .world_mut()
+            .get_mut::<ActiveAuras>(unit)
+            .unwrap()
+            .auras
+            .push(a);
+    }
+
+    fn clear_on(&mut self, unit: Entity) {
+        self.app
+            .world_mut()
+            .get_mut::<ActiveAuras>(unit)
+            .unwrap()
+            .auras
+            .clear();
+    }
+
     fn put(&mut self, a: Aura) {
         let w = self.wearer;
         self.app
@@ -491,7 +530,7 @@ fn frames_to(dt: f32, secs: f32) -> u32 {
 fn only_the_stun_scatters_and_every_other_break_is_named() {
     let silent: BTreeSet<String> = AuraType::ALL
         .into_iter()
-        .filter(|a| matches!(break_end(*a), BreakEnd::KnownSilent { card: "AS-432", .. }))
+        .filter(|a| matches!(break_end(*a), BreakEnd::KnownSilent { card: "AS-514", .. }))
         .map(|a| format!("{a:?}"))
         .collect();
     let want: BTreeSet<String> = [
@@ -706,6 +745,178 @@ fn a_stun_broken_mid_grow_scatters_from_where_it_reached() {
         frames += 1;
     }
     assert_eq!(frames, frames_to(h.dt, SCATTER_SECS));
+}
+
+/// The whirl's own bob (`STUN_BOB_AMP` 0.04 over `STUN_BOB_PERIOD` 1.6 s).
+const WHIRL_BOB: f32 = 0.04;
+const WHIRL_BOB_PERIOD: f32 = 1.6;
+/// Over a combatant's body centre.
+const WHIRL_LIFT: f32 = 1.55;
+
+/// The scatter starts exactly where the whirl stood on the last frame before
+/// the break: each bead's first scatter frame is its last pose plus one
+/// frame's flight out from the hub's axis and one frame's growth, and the hub
+/// holds the height the whirl had at the break, bob and all — for a whirl
+/// fully grown and for one still growing.
+#[test]
+fn the_scatter_starts_where_the_whirl_stood() {
+    for grown_for in [30u32, 4] {
+        let mut h = Harness::new();
+        h.camera(camera_at(WEARER_AT, 60.0, 38.7, 0.3));
+        h.put(kidney_shot());
+        h.ticks(grown_for);
+        let (rig, _) = h.rig();
+        // The whirl's age at the break, from the clock alone: it was built on
+        // the frame the stun was first seen.
+        let age = summed(h.dt, grown_for);
+        let hub_y =
+            |age: f32| WEARER_AT.y + WHIRL_LIFT + WHIRL_BOB * (age * TAU / WHIRL_BOB_PERIOD).sin();
+        let hub_before = h.global(rig).translation();
+        assert_vec(
+            "the whirl's hub",
+            hub_before,
+            Vec3::new(WEARER_AT.x, hub_y(age), WEARER_AT.z),
+            1e-4,
+        );
+        let last: Vec<(Entity, Vec3, f32)> = h
+            .beads(rig)
+            .into_iter()
+            .map(|(b, _, _)| {
+                let g = h.global(b);
+                (b, g.translation(), g.scale().x)
+            })
+            .collect();
+        assert_eq!(last.len(), BEADS);
+        h.use_medallion();
+        for frame in 1..=3u32 {
+            h.tick();
+            let k = summed(h.dt, frame) / SCATTER_SECS;
+            let hub = h.global(rig).translation();
+            assert_vec(
+                &format!("hub, frame {frame}"),
+                hub,
+                Vec3::new(WEARER_AT.x, hub_y(age), WEARER_AT.z),
+                1e-4,
+            );
+            for (bead, at, scale) in &last {
+                let out = *at - hub_before;
+                let theta = out.z.atan2(out.x);
+                let dir = Vec3::new(theta.cos(), SCATTER_RISE, theta.sin()).normalize();
+                let g = h.global(*bead);
+                assert_vec(
+                    &format!("bead, frame {frame}, grown {grown_for}"),
+                    g.translation(),
+                    *at + dir * SCATTER_TRAVEL * k,
+                    1e-4,
+                );
+                let want = scale * (1.0 + SCATTER_GROWTH * k);
+                assert!(
+                    close(g.scale().x, want),
+                    "frame {frame}: scale {} vs {want}",
+                    g.scale().x
+                );
+            }
+        }
+    }
+}
+
+/// A break scatters its own wearer's whirl and no one else's. Beside the
+/// wearer, one unit's stun holds through the break (its whirl neither
+/// scatters nor retracts) and another's ends on the break's frame (its whirl
+/// retracts).
+#[test]
+fn a_break_scatters_only_its_wearers_whirl() {
+    let mut h = Harness::new();
+    let held = h.other(Vec3::new(-6.0, 1.0, 4.0));
+    let ending = h.other(Vec3::new(8.0, 1.0, 1.0));
+    for unit in [h.wearer, held, ending] {
+        h.put_on(unit, kidney_shot());
+    }
+    h.ticks(30);
+    let rig_of = |h: &mut Harness, unit: Entity| -> (Entity, CcRigView) {
+        let mut q = h.app.world_mut().query::<(Entity, &CcRig)>();
+        let found: Vec<(Entity, Entity)> = q
+            .iter(h.app.world())
+            .filter(|(_, r)| r.owner == unit)
+            .map(|(e, _)| (e, unit))
+            .collect();
+        assert_eq!(found.len(), 1, "one whirl on {unit:?}");
+        h.rigs()
+            .into_iter()
+            .find(|(e, _)| *e == found[0].0)
+            .unwrap()
+    };
+    let rigs = [h.wearer, held, ending].map(|u| rig_of(&mut h, u).0);
+    h.use_medallion();
+    h.clear_on(ending);
+    h.tick();
+    let states: Vec<(Option<f32>, Option<f32>)> = rigs
+        .iter()
+        .map(|r| {
+            let v = h.rigs().into_iter().find(|(e, _)| e == r).unwrap().1;
+            (v.scatter, v.retract)
+        })
+        .collect();
+    assert_eq!(
+        states,
+        vec![(Some(h.dt), None), (None, None), (None, Some(h.dt))],
+        "wearer scatters, the held stun stays, the ended one retracts"
+    );
+}
+
+/// The ribbon's sparks are born at its top as it was drawn on the wearer's
+/// body: held 1.5 yd off its rest and bobbing, never at the top a ribbon on
+/// the unit's root would have.
+#[test]
+fn the_sparks_leave_the_ribbon_as_drawn() {
+    let mut h = Harness::new();
+    h.camera(camera_at(WEARER_AT, 60.0, 38.7, 0.0));
+    {
+        let mut m = h.app.world_mut().resource_mut::<Motion>();
+        m.lift = 1.5;
+        m.bob = 0.05;
+    }
+    h.stunned();
+    h.use_medallion();
+    // The bench's `RIB`: the top ring, 1.5 turns round at 0.92 yd, 1.4 up.
+    let a = 1.5 * TAU;
+    let top = Vec3::new(a.cos() * 0.92, 1.4, a.sin() * 0.92);
+    let mut seen = BTreeSet::new();
+    let mut drawn_before: Option<Vec3> = None;
+    let mut born = 0;
+    for _ in 0..frames_to(h.dt, RIBBON_LIFE) {
+        h.tick();
+        let ribbons = h.ribbons();
+        let Some(ribbon) = ribbons.first().map(|r| r.0) else {
+            break;
+        };
+        let g = h.global(ribbon);
+        let mut q = h
+            .app
+            .world_mut()
+            .query::<(Entity, &DispelSpark, &GlobalTransform)>();
+        let sparks: Vec<(Entity, Vec3, Vec3)> = q
+            .iter(h.app.world())
+            .map(|(e, s, t)| (e, s.velocity, t.translation()))
+            .collect();
+        for (e, velocity, at) in sparks {
+            if !seen.insert(e) {
+                continue;
+            }
+            // Born this frame at the top as drawn last frame, turned by this
+            // frame's spin, then flown one frame.
+            let from = drawn_before.expect("a spark on the ribbon's first frame");
+            let want = from + g.rotation() * top + velocity * h.dt;
+            assert_vec("newborn spark", at, want, 1e-4);
+            born += 1;
+        }
+        drawn_before = Some(g.translation());
+    }
+    assert!(born > 10, "{born} sparks");
+    // The body really was off its root: a root-anchored top is 1.5 yd lower.
+    let body = h.body.unwrap();
+    let off = h.global(body).translation().y - h.global(h.wearer).translation().y;
+    assert!(off > 1.4, "the body stood {off} yd off its root");
 }
 
 /// Control: a stun that ends on its own (here, any removal that is not the
@@ -1068,8 +1279,8 @@ fn the_beads_and_sparks_face_the_camera() {
         if h.rigs().iter().any(|(e, _)| *e == rig) {
             for (bead, _, _) in h.beads(rig) {
                 let r = h.global(bead).rotation();
-                assert_vec("bead Z", r * Vec3::Z, back, 1e-3);
-                assert_vec("bead X", r * Vec3::X, right, 1e-3);
+                assert_vec("bead Z", r * Vec3::Z, back, 1e-5);
+                assert_vec("bead X", r * Vec3::X, right, 1e-5);
                 beads += 1;
             }
         }
@@ -1078,8 +1289,8 @@ fn the_beads_and_sparks_face_the_camera() {
             .world_mut()
             .query_filtered::<&GlobalTransform, With<DispelSpark>>();
         for g in q.iter(h.app.world()) {
-            assert_vec("spark Z", g.rotation() * Vec3::Z, back, 1e-3);
-            assert_vec("spark X", g.rotation() * Vec3::X, right, 1e-3);
+            assert_vec("spark Z", g.rotation() * Vec3::Z, back, 1e-5);
+            assert_vec("spark X", g.rotation() * Vec3::X, right, 1e-5);
             sparks += 1;
         }
     }

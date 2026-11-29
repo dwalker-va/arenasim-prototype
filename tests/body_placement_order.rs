@@ -590,3 +590,38 @@ fn the_client_keeps_every_ordering_the_effects_rest_on() {
     assert!(!update.orders("animate_client_particles", "update_bleed_sprays"));
     assert!(!update.orders("animate_heal_impacts", "spawn_heal_impacts"));
 }
+
+/// The Medallion's break is drawn only while its use is resolved: it runs on
+/// the combat sim's own condition (`combat_sim_runs`), not on the scene's, so
+/// a use queued on the deciding tick, which `process_on_use_items` never
+/// resolves, draws nothing through the victory celebration. Read off the
+/// client's FixedUpdate before it is built, where each system's run
+/// conditions still sit beside it.
+#[test]
+fn the_medallion_break_runs_only_while_the_combat_sim_does() {
+    let mut app = client_app();
+    let conditions = |app: &mut App, system: &str| -> Vec<String> {
+        let schedules = app.world().resource::<Schedules>();
+        let schedule = schedules
+            .get(FixedUpdate)
+            .expect("the client has FixedUpdate");
+        let found: Vec<Vec<String>> = schedule
+            .graph()
+            .systems()
+            .filter(|(_, s, _)| short(&s.name()) == system)
+            .map(|(_, _, c)| c.iter().map(|c| short(&c.name())).collect())
+            .collect();
+        assert_eq!(found.len(), 1, "one {system}");
+        found.into_iter().next().unwrap()
+    };
+    assert_eq!(
+        conditions(&mut app, "spawn_medallion_breaks"),
+        vec!["combat_sim_runs".to_string()]
+    );
+    // Non-vacuity: the reader tells the two conditions apart. Divine
+    // Shield's hands, read at the head of the tick, run on the scene's.
+    assert_eq!(
+        conditions(&mut app, "spawn_divine_shield_cast_hands"),
+        vec!["in_combat_scene".to_string()]
+    );
+}

@@ -341,9 +341,6 @@ pub fn cc_envelope(age: f32, retract: Option<f32>, grow_secs: f32, retract_secs:
     }
 }
 
-/// How long a rig takes to retract once its exit is armed. Bark roots play the
-/// state model's 1.3s death sequence; the ice and the web sink on the shared
-/// envelope.
 /// Where a scattering bead stands in its hub's frame and how large its sparkle
 /// quad is, `k` of the way (0..1) through the scatter. `rest` and `size` are
 /// the bead's ([`CcBead`]); `envelope` the whirl's grow envelope at the break,
@@ -379,6 +376,9 @@ pub fn stun_bead_light() -> (Color, LinearRgba) {
     (STUN_BEAD_COLOR, STUN_BEAD_EMISSIVE)
 }
 
+/// How long a rig takes to retract once its exit is armed. Bark roots play the
+/// state model's 1.3s death sequence; the ice and the web sink on the shared
+/// envelope.
 pub fn retract_secs(rig: &CcRig) -> f32 {
     match (rig.kind, rig.style) {
         (CcKind::Root, Some(RootStyle::Roots)) => root_tendrils_retract_secs(),
