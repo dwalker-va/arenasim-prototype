@@ -4,8 +4,10 @@ Status: **v1 shipped 2026-09-05** (board + orchestrator protocol + Engineer role
 **Tester stage shipped** (card AS-1); **Release Manager stage shipped** (card AS-2);
 **board moved off the claude.ai artifact onto a local MCP daemon** (card AS-153);
 **milestone flow from v0.7** (card AS-174): cards land on `main`, the orchestrator
-merges each Tester-approved PR, and the user reviews once per milestone, on a
-review page the board builds, instead of card by card.
+merges each approved PR, and the user reviews once per milestone, on a
+review page the board builds, instead of card by card; **risk-tiered review**
+(card AS-517): one gate record per tree (`scripts/gate.py`, AS-516), and a
+Reviewer, a Tester or the orchestrator by the kind of round (*Review tiers*).
 
 A lightweight kanban board drives autonomous agent sessions on the dev machine.
 The board is the **source of truth for workflow state**; PRs are the source of
@@ -62,7 +64,7 @@ relax: there is still **ONE orchestrator** spawning workers. The claim guard
 stops a double spawn of one card, but a second orchestrator would still be
 running the whole pipeline alongside the first — and its startup sweep would
 release the first one's live claims (see Known limits). Workers (Engineer,
-Tester, Release Manager) never write to the board; they report to the
+Reviewer, Tester, Release Manager) never write to the board; they report to the
 orchestrator.
 
 Every write names an **actor** — the writing session's tag (`orchestrator` for
@@ -124,10 +126,10 @@ the live-claim audit joins claims to live agents mechanically.
 `pr` and `worktree` are new too. **`pr` is the card's own implementing pull
 request; `links` are references** — a prerequisite PR that had to merge before
 the card could start, the PR where a finding was made, a workshop page. The
-review gate, the Tester spawn and the release bundle all read `pr`, never
+review gate, the review spawn and the release bundle all read `pr`, never
 `links`, so a reference can no longer pass for the card's own work.
 **`worktree`** is the absolute path of the tree the card's branch is checked
-out in (the Engineer's, never a Tester's detached tree), so the user can `cd`
+out in (the Engineer's, never a reviewer's detached tree), so the user can `cd`
 there and `cargo run --release`. It is informational: the daemon records and
 shows it and never checks, creates or deletes the directory; a merged card's
 tree may be long gone.
@@ -187,8 +189,8 @@ returns the whole card instead; read with `get_card` when you need the body.
 | `backlog` | written, not started | none |
 | `needs_input` | agent blocked on the user; `question.text` holds the question | answering on the board moves the card back to `in_progress` with `agent: null` |
 | `in_progress` | an agent should be / is working it | orchestrator spawns the card's role agent when `agent == null` |
-| `review` | PR open, awaiting the **Tester's** verification | orchestrator spawns the Tester on entry; APPROVE → the orchestrator merges the PR and `mark_merged` moves the card to `merged`; REJECT → back to `in_progress` with findings |
-| `merged` | Tester-approved **and merged to `main`**, awaiting its milestone's review | none per card — the milestone review is the user's gesture (see The milestone loop) |
+| `review` | PR open, awaiting **review** at its tier (*Review tiers*) | orchestrator spawns the Reviewer or Tester on entry, or self-checks; APPROVE → the orchestrator merges the PR and `mark_merged` moves the card to `merged`; REJECT → back to `in_progress` with findings |
+| `merged` | approved **and merged to `main`**, awaiting its milestone's review | none per card — the milestone review is the user's gesture (see The milestone loop) |
 | `done` | merged, and its milestone **closed** (the user approved it) | bundled into the next release (see Release flow) |
 | `archived` | shipped in a release (or was that release's trigger card), `released` holding the tag — **or** cancelled: retired with `cancel_card`, never shipped, `cancelled` holding why | none — terminal |
 
@@ -243,10 +245,10 @@ core-combat card to run serially.
   so `main` may hold half of a milestone. Keep it green (the default `cargo
   test` passes) whatever else it holds. Feature or version branches only when
   two milestones run at once and ship independently.
-- **The Tester still gates every card**, exactly as before. On APPROVE the
-  **orchestrator merges the PR itself** and records it with `mark_merged`,
-  which moves the card to `merged` with its `merge_sha`. Engineers and Testers
-  still never merge.
+- **Review still gates every card**, at the tier *Review tiers* sets. On APPROVE
+  the **orchestrator merges the PR itself** and records it with `mark_merged`,
+  which moves the card to `merged` with its `merge_sha`. Engineers, Reviewers and
+  Testers still never merge.
 - **Sequencing is the orchestrator's job**: dependencies, overlapping files,
   and sim changes that would invalidate each other's measurements.
 - **Sweeps are deferred to one milestone sweep.** A card runs a balance sweep
@@ -312,7 +314,7 @@ testing` — written out rather than omitted, so a genuinely empty eyeball pass 
 distinguishable from an author who never considered one. A qualifying clause may say
 why ("— headless-only change"), but one that still asks for something ("…, but watch
 the glow") makes the line a step, never a nothing-to-check.
-The Engineer writes it; the Tester checks it both ways before APPROVE — a "nothing"
+The Engineer writes it; the review checks it both ways before APPROVE — a "nothing"
 on a diff that changes something visible, and a step asking a person to confirm what a
 test already proves, are each a finding; the orchestrator
 copies it into the card's `human_testing`, one step per line with each `replay:` line
@@ -440,13 +442,14 @@ do not spawn. `gate_refused` means a non-pm card is missing its own `pr`.
 
 Cards run in parallel. A PR does not rebase just because main moved.
 
-- **Default.** When `git merge-tree` against current main is clean, the Tester runs the
-  default `cargo test` once on that merged tree, and the orchestrator merges with a
-  merge commit (`gh pr merge --merge --match-head-commit <full sha>`). Nothing is
-  re-swept.
-- **The merged-tree check includes Lint's two commands** — `cargo fmt --check` and
+- **Default.** When `git merge-tree` against current main is clean, the review
+  verifies the gate record of that merged tree
+  (`scripts/gate.py verify --tree "$(git merge-tree --write-tree <main> <head>)"`),
+  and the orchestrator merges with a merge commit
+  (`gh pr merge --merge --match-head-commit <full sha>`). Nothing is re-swept.
+- **The merged tree's record includes Lint's two commands** — `cargo fmt --check` and
   `cargo clippy --all-targets -- -D warnings`, as `.github/workflows/lint.yaml` runs
-  them.
+  them. A record is keyed by tree, so a merge whose tree was already gated reuses it.
 - **Merge on approve; hold what collides.** Main moving under an approved PR is the
   most expensive thing in a busy wave: every re-merge re-renders snapshots, re-runs
   about half an hour of gates, and often re-tests. AS-298 re-merged three times
@@ -460,8 +463,9 @@ Cards run in parallel. A PR does not rebase just because main moved.
 - **Check a small round yourself.** When a round after an approval changes only a merge
   of main, docs or comments, the orchestrator checks the diff itself before merging.
   It diffs the head against `git merge-tree` of the last tested tree with current
-  main, confirms the delta is what the engineer said, and merges with no Tester. A
-  round that changes rule code gets a Tester at DELTA tier (*Re-test tiers*, below).
+  main, confirms the delta is what the engineer said, verifies the gate record of the
+  merged tree, and merges with no review agent. A round that changes rule code gets
+  the review its tier names, at DELTA scope (*Review tiers*, below).
 - **Check for attribution lines before every merge:** `git log --format=%B
   origin/main..<head>` and the PR body, for `Claude-Session:`, `Co-Authored-By` or
   "Generated with". If any are present, don't merge. Getting rid of them needs a
@@ -490,7 +494,7 @@ Cards run in parallel. A PR does not rebase just because main moved.
 ### Waking the orchestrator
 
 **When to arm the monitor.** Workers wake the orchestrator by themselves: every
-Engineer and Tester completion arrives as a notification. In the 2026-11-07 build
+Engineer, Reviewer and Tester completion arrives as a notification. In the 2026-11-07 build
 wave the board monitor expired about 15 times and delivered nothing but the board's
 own `unblocked` events, which the orchestrator had just caused. So arm it only when an
 event can arrive from outside this session:
@@ -585,9 +589,9 @@ limits.) Therefore, before arming the monitor, `list_cards(column:
   other role agent died mid-run): `release_claim(id, activity: <noting the
   recovery>)`. The normal spawn rule (step 2 below) then respawns it on this
   same pass.
-- Every `review` card with `agent.status == "working"` (a Tester died
-  mid-run): the same `release_claim`. The review-entry rule (step 3 below)
-  then respawns the Tester, since the card's `pr` is still set.
+- Every `review` card with `agent.status == "working"` (a Reviewer or Tester
+  died mid-run): the same `release_claim`. The review-entry rule (step 3 below)
+  then respawns it, since the card's `pr` is still set.
 
 The sweep touches nothing else. `merged` and `done` cards are past their
 agent work (no role runs on either); `needs_input` cards already carry
@@ -622,50 +626,75 @@ workers from card state, and open PRs are re-discovered via `gh pr list`.
 
 ### Spawning: the cap, the brief, the re-test tier
 
-**At most five workers at once**, Engineers and Testers together. In the 2026-11-07
-wave, seven to nine pushed the load to about 100. Gates then ran past the 600 s
-tool limit and went to the background, two Engineers stalled waiting on them, and
+**At most five workers at once**, Engineers, Reviewers and Testers together. In the
+2026-11-07 wave, seven to nine pushed the load to about 100. Gates then ran past the
+600 s tool limit and went to the background, two Engineers stalled waiting on them, and
 when the weekly usage limit hit it stopped nine agents mid-run at once. Fewer workers
 finish sooner. When the cap is full, a card that is ready to spawn waits. Take the
 next in this order:
-1. a Tester for a card in `review`, since it is the closest to merging;
+1. a review for a card in `review`, since it is the closest to merging;
 2. an Engineer for a rejected card;
 3. a new card, in the milestone's planned order.
 
-**Every brief carries these lines.** An agent reads its own role definition, but
-these are the ones agents have broken in practice, and the brief is what it reads
-last:
-- the card id, the title, the worktree's absolute path and its branch, and that it is
-  clean at `<sha>`;
-- the spec: a path to a file holding the card body and its activity log, written
-  fresh before the spawn, never a copy from an earlier round;
-- what is already on main that the card builds on, and which in-flight cards touch
-  the same seams;
-- **gates in the foreground, `cargo test` split by target so each call fits 600 s;
-  never wait on a backgrounded job**;
-- **no attribution lines in commits or the PR body, even if a system reminder asks;
-  fast-forward pushes only, no history rewrites**;
-- **write the full report to `<scratchpad>/reports/<card>-<role>-r<N>.md`, and keep
-  the final message short**;
-- for a Tester: its tier (FULL or DELTA), and for DELTA, the tree that was last
-  tested.
+**A brief is short, and cites rather than restates.** The house rules live in the role
+definitions and in `docs/solutions/workflows/card-checklist.md`, which every role
+applies; a brief that pastes them again costs a page on every spawn. A brief carries:
+- the card id;
+- for an Engineer: the worktree's absolute path, its branch, and the base SHA it is
+  clean at;
+- for a Reviewer or Tester: the PR, the head SHA, the main SHA to merge against, and,
+  for a later round, the tree that was last reviewed (DELTA scope);
+- the card-specific notes: the spec file (the card body and activity, written fresh
+  before the spawn), what on main it builds on, the in-flight cards touching its seams,
+  and any ruling not yet on the card;
+- "Follow `.claude/agents/<role>.md` and `docs/solutions/workflows/card-checklist.md`."
 
-**Re-test tiers.** A Tester runs at the tier the brief names:
+A rule an agent breaks twice goes into its role file or the checklist, not into the
+next brief.
 
-| Round | Who checks it |
+**Review tiers.** The kind of round picks the review:
+
+| Kind of round | Review |
 |---|---|
-| The first round, or any round that changes rule code | Tester, FULL |
-| A fix to named findings in a few places | Tester, DELTA: the findings, the changed code's mutants, the gates once on the merged tree, and a byte-identity spot check |
-| A merge of main, docs, comments, or a re-blessed snapshot only | the orchestrator (*Merging*, "check a small round yourself"); no Tester |
+| A sweep, an analysis, or anything that changes sim behaviour or the AI | FULL Tester (`.claude/agents/tester.md`), trusting the gate record |
+| A visual or tooling card whose tests use the shared probe helpers | Reviewer (`.claude/agents/reviewer.md`); it may run on a smaller model |
+| A test-only, comment-only, or merge-only round | Orchestrator self-check (*Merging*, "check a small round yourself") |
 
-**Copy the full report onto the card.** On each Engineer or Tester completion, append
-the report file it names to the card body with `append_to_body` (heading `Engineer
-report r<N>` or `Tester report r<N>`). Use the short message for the board write.
-The next round's brief then points at the card body, and nothing lives only in the
-orchestrator's context. If a message arrives truncated and names no file, ask the
-agent for the file, not for the rest of the message.
+- **Every tier trusts the gate record.** The Engineer runs `scripts/gate.py run` (AS-516)
+  on its head, and the review runs `scripts/gate.py verify --tree <merged tree>`. Gates
+  are re-run only where that record is missing, red, or short of the byte-identity the
+  card needs, and the verdict says so.
+- **Scope is separate from tier.** A card's first round, and any round that changes rule
+  code, is reviewed in full. A later round that fixes named findings is reviewed at
+  DELTA scope: the findings, mutants on the changed code, the merged tree's record and a
+  byte-identity spot check.
+- **When in doubt, take the higher tier.** A visual card that also changes a sim system
+  is FULL. A Reviewer that finds such a change opens its FINDINGS with `re-tier: FULL`;
+  the orchestrator then spawns a FULL Tester rather than acting on that verdict.
 
-**Duplicate reports.** Agents often send the same report two or three times. Act on the first, and treat later copies as no-ops unless something in them is
+**Pilot: the Reviewer tier, from 2026-11-28.** The next three visual cards are
+reviewed on the Reviewer tier. For each, the orchestrator records on the card:
+- the rounds it took;
+- the agents spawned for it;
+- whether the milestone review later found a defect that the review passed.
+
+The baseline is the 0.9 visual cards: about 2.3 rounds a card, each round a full
+Tester. Once the third card merges, the orchestrator reports the comparison to the user,
+who decides whether the tier stays. Until then, a defect a Reviewer passed is a pilot
+finding: note it on the card it was found on.
+
+**Copy the full report onto the card.** On each Engineer, Reviewer or Tester completion,
+append the report file it names to the card body with `append_to_body` (heading
+`Engineer report r<N>`, `Reviewer report r<N>` or `Tester report r<N>`). Use the short
+message for the board write. The next round's brief then points at the card body, and
+nothing lives only in the orchestrator's context. If a message arrives truncated and
+names no file, ask the agent for the file, not for the rest of the message.
+
+**One report, sent once.** Every role sends its final report exactly once, as one short
+message with the detail in the report file, and answers a later message with only what
+is new. That is a requirement in each role's definition, not just an orchestrator
+habit. Agents in 0.9 often sent the same report two or three times. If one still
+arrives twice, act on the first and treat the copy as a no-op unless something in it is
 new.
 
 **On each wake** (a monitor notification, or a worker's completion). Every
@@ -704,14 +733,19 @@ versioned write passes the `version` of the card as you last read it — from
 3. For every card matching **all three** of: `column == "review"`; **and**
    (`agent == null` **or** `agent.status == "done"`); **and** its own `pr` is
    set (`done` is the normal Engineer hand-off; `null` is a claim reset by
-   startup recovery). Never pick a PR out of `links` — those are references:
-   a. `claim_card(id, name: "<card id>-test")` first — no `worktree`: the
-      Tester's tree is not the card's branch; refused means skip, as in 2a.
-   b. Spawn the Tester via the Agent tool — `subagent_type: "tester"` (fall back
-      to `general-purpose` carrying the role prompt from
-      `.claude/agents/tester.md` if the definition isn't loaded in this session),
-      `isolation: "worktree"`, `name: <card id>-test`, prompt = card id + title +
-      full spec + `pr.url`. Same worktree allocation rule as 2b.
+   startup recovery). Never pick a PR out of `links` — those are references.
+   First pick the round's tier (*Review tiers*), and record it in the activity
+   line. For an orchestrator self-check, do it now and act on its result as step 5
+   does (`by: "orchestrator"`); otherwise:
+   a. `claim_card(id, name: "<card id>-test")` for a Tester, or
+      `"<card id>-review"` for a Reviewer, first — no `worktree`: the reviewer's
+      tree is not the card's branch; refused means skip, as in 2a.
+   b. Spawn it via the Agent tool — `subagent_type: "tester"` or `"reviewer"`
+      (fall back to `general-purpose` carrying the role prompt from
+      `.claude/agents/<role>.md` if the definition isn't loaded in this session),
+      `isolation: "worktree"`, `name: <the claimed name>`, prompt = the brief
+      (*A brief is short*, above) with `pr.url`. Same worktree allocation rule
+      as 2b.
    A `review` card *without* a `pr` is not spawnable — it needs a human (or a
    board fix), so treat it like `needs_input`. (The daemon's PR gate makes
    that a pm card's state only.)
@@ -726,33 +760,34 @@ versioned write passes the `version` of the card as you last read it — from
      fields change in the same write, so no interrupted turn can leave one
      without the others. `links` is untouched: the card's own PR is not a
      reference. FOLLOWUPS become backlog cards (`create_card`, on no milestone
-     unless the user puts them on one). (Step 3 then spawns the Tester on this
+     unless the user puts them on one). (Step 3 then starts the review on this
      same pass.)
    - `NEEDS_INPUT` → `move_card(id, "needs_input", patch: {question: {text:
      QUESTION}, agent: null, worktree: <WORKTREE, when the report has one>},
      activity: …)`.
    - `FAILED` → the same single `move_card` as NEEDS_INPUT, with the failure as
      the question text (same claim reset).
-5. On a Tester's completion notification, parse its `VERDICT:` report and
-   write the board accordingly:
+5. On a Reviewer's or Tester's completion notification, parse its `VERDICT:`
+   report and write the board accordingly (`by: "reviewer"` or `"tester"`; the
+   Reviewer's report has the same fields, with `TIER: REVIEWER`):
    - `APPROVE` → merge the PR (`gh pr merge <n> --merge`; the repo keeps merge
      commits), read its merge commit (`gh pr view <n> --json mergeCommit`), then
      one `mark_merged(id, pr: {url}, merge_sha, expected_version, activity:
-     <the FINDINGS note>, by: "tester")`: the card moves to `merged` and the
-     Tester's claim closes in the same write, so an approved card never sits in
-     `review` where step 3 would hand it back to a Tester. A card on no
+     <the FINDINGS note>, by: <the role>)`: the card moves to `merged` and the
+     review's claim closes in the same write, so an approved card never sits in
+     `review` where step 3 would hand it back for review. A card on no
      milestone has no review to wait for: move it `merged` → `done` in the same
-     wake, so the next release bundles it. The Engineer and
-     Tester contracts still forbid *them* from merging. If the PR no longer
+     wake, so the next release bundles it. The Engineer,
+     Reviewer and Tester contracts still forbid *them* from merging. If the PR no longer
      merges cleanly (`main` moved under it), do not merge: `move_card(id,
      "in_progress", append: {heading: "Merge conflict — <date>", text: "PR #N no
-     longer merges into main: rebase onto main, resolve, re-run the gates"})`,
+     longer merges into main: merge main, resolve, re-run scripts/gate.py run"})`,
      and step 2 respawns an Engineer on the same branch.
-   - `REJECT` → one `move_card(id, "in_progress", append: {heading: "Tester
-     findings — <date>", text: <the FINDINGS verbatim>}, activity: …, by:
-     "tester")`. The findings (the next Engineer's spec addendum) and the move
+   - `REJECT` → one `move_card(id, "in_progress", append: {heading: "<Reviewer
+     or Tester> findings — <date>", text: <the FINDINGS verbatim>}, activity: …,
+     by: <the role>)`. The findings (the next Engineer's spec addendum) and the move
      land in the same write, so no interrupted turn can leave findings appended
-     to a card still in `review` under the Tester's claim. Entering
+     to a card still in `review` under the review's claim. Entering
      `in_progress` sets `agent: null` itself — step 2 then spawns a fresh
      Engineer, who receives the findings as part of the spec.
    - A malformed report (no parseable `VERDICT:`) → `move_card(id,
@@ -931,10 +966,10 @@ had asked for the requirement yet — that is the point of writing it down.
    earlier writes that do the damage locally. `pwd` alone will not tell you: it reports
    the flapped location, not your tree's branch. A detached HEAD **in your card's
    worktree** means stop and recover; a second tree kept deliberately detached for
-   before/after baselining is not a fault. (The Tester's whole checkout is detached by
+   before/after baselining is not a fault. (A Tester's or Reviewer's whole checkout is detached by
    sanctioned fallback, so it pins on the PR head SHA, and its trigger is *before it
    measures and again before it reports* rather than a push it never makes. See
-   `.claude/agents/tester.md`.)
+   `.claude/agents/tester.md` and `reviewer.md`.)
 3. **The push precondition.** Immediately before pushing, confirm that
    `git -C <abs> branch --show-current` equals the card's branch **and**
    `git -C <abs> rev-parse HEAD` equals the SHA the verification actually ran on. If
@@ -1045,12 +1080,20 @@ other costs a result you believed.
   the file and files the cards itself.
 - **Engineer** — `.claude/agents/engineer.md`. Isolated worktree → PR, whose description
   states what a human must check (see The milestone loop). Reports
-  `READY_FOR_REVIEW / NEEDS_INPUT / FAILED` in a fixed format.
-- **Tester** — `.claude/agents/tester.md`. Verification only: no Edit/Write
-  tools by definition. Checks out the card's PR branch in its own isolated
-  worktree (`gh pr checkout`, detached-fetch fallback), runs
-  `cargo build --release` + `cargo test` plus the probe/snapshot suites the diff
-  touches (movement probes, registration audit, layout/egui snapshots), and does
+  `READY_FOR_REVIEW / NEEDS_INPUT / FAILED` in a fixed format, with the tree hash
+  of its green `scripts/gate.py` record.
+- **Reviewer** — `.claude/agents/reviewer.md`. The Reviewer tier (*Review tiers*):
+  an adversarial review scoped to the diff, read and verify only. Verifies the gate
+  record of the head merged with main instead of re-running the gates, re-reads the
+  card and the source it cites, plants mutants on every new rule, call site and
+  claimed property, checks every claim in the PR body against code or data, and
+  applies the checklist. Reports the Tester's `VERDICT:` format with `TIER:
+  REVIEWER`, in one message under about 1,500 characters.
+- **Tester** — `.claude/agents/tester.md`. The FULL tier. Verification only: no
+  Edit/Write tools by definition. Checks out the card's PR in its own isolated
+  worktree (detached fetch), verifies the merged tree's gate record, runs the
+  probe/snapshot suites the diff touches (movement probes, registration audit,
+  layout/egui snapshots) and measures what the card claims, and does
   an independent review of the diff (correctness, repo conventions,
   byte-identity constraints, missing registrations) plus a check that the PR's
   human-testing statement is present, true, and asks a person only for what a
