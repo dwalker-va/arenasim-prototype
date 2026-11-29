@@ -987,77 +987,93 @@ fn the_dome_is_drawn_as_the_bench_draws_it_at_any_frame_rate() {
 /// The trailing stars at 8, 16 and 33 ms frames: the bench's 191, each born
 /// where its rate owes it inside the square round the Priest's feet, flying
 /// straight at the spread speed within 1.4 rad of up, spinning 0.6 turns a
-/// second, sized, faded and coloured on the bench's keys, additive.
+/// second, sized, faded and coloured on the bench's keys, additive. The
+/// spread is the ruling's 1.6 × (reach / 10): 1.6 at the shipped 10 yd, and
+/// 1.2 for a book patched to 7.5, whose square (born across it to within a
+/// tenth of its edges) and speed shrink with it.
 #[test]
 fn the_trailing_stars_fly_as_the_bench_draws_them_at_any_frame_rate() {
     let births = bench_births(&stars::RATE.map(|(t, r)| (t * 1000.0, r)), (0.0, DOME_MS));
     assert_eq!(births.len(), 191, "the bench's track owes 191");
-    for dt in [0.008, 0.016, 0.033] {
-        let mut h = Harness::with_tick(dt);
-        let root = Vec3::new(3.0, COMBATANT_Y, 1.0);
-        let floor = floor_under(root);
-        let priest = h.priest(root, None);
-        h.nova(priest);
-        let speed = stars::SPEED * NOVA_SPREAD;
-        let half = stars::AREA * NOVA_SPREAD / 2.0;
-        let half_y = stars::AREA_Y * NOVA_SPREAD / 2.0;
-        // Per star: its launch, from its first sighting, and its roll then.
-        let mut seen: BTreeMap<u32, (Vec3, Vec3, f32, f32)> = BTreeMap::new();
-        loop {
-            h.tick(1);
-            let Some(&(rig, ..)) = h.domes().first() else {
-                break;
-            };
-            let age = h.domes()[0].3;
-            for d in h.drawn::<DomePiece>(rig) {
-                let DomePiece::Star { j, born, .. } = d.piece else {
-                    continue;
+    for (patch, spread) in [(None, NOVA_SPREAD), (Some(7.5), 1.2)] {
+        for dt in [0.008, 0.016, 0.033] {
+            let mut h = Harness::with_tick(dt);
+            let root = Vec3::new(3.0, COMBATANT_Y, 1.0);
+            let floor = floor_under(root);
+            let priest = h.priest(root, patch);
+            h.nova(priest);
+            let speed = stars::SPEED * spread;
+            let half = stars::AREA * spread / 2.0;
+            let half_y = stars::AREA_Y * spread / 2.0;
+            // How far out of the square's centre the stars were born, per axis.
+            let mut reach = Vec3::ZERO;
+            // Per star: its launch, from its first sighting, and its roll then.
+            let mut seen: BTreeMap<u32, (Vec3, Vec3, f32, f32)> = BTreeMap::new();
+            loop {
+                h.tick(1);
+                let Some(&(rig, ..)) = h.domes().first() else {
+                    break;
                 };
-                assert!(
-                    close(born, births[j as usize], 1e-3),
-                    "star {j}: born {born}"
-                );
-                let page = age - born;
-                if page.abs() < 1e-4 || (page - stars::LIFE).abs() < 1e-4 {
-                    continue;
-                }
-                assert_eq!(d.visible, (0.0..stars::LIFE).contains(&page), "star {j}");
-                if !d.visible {
-                    continue;
-                }
-                let t = page / stars::LIFE;
-                assert!(close(d.scale.x, 2.0 * keys(&stars::SCALE, t), 1e-4));
-                assert!(close(d.alpha, keys(&stars::ALPHA, t), 2e-3));
-                assert!(rgb_near(d.rgb, keys3(&stars::RGB, t), 1.01));
-                assert_eq!(d.mode, AlphaMode::Add);
-                let roll = roll_of(Quat::IDENTITY, d.rotation);
-                match seen.get(&j) {
-                    None => {
-                        // The first sighting gives its start and launch: the
-                        // start in the square, the launch in the cone.
-                        seen.insert(j, (d.at, Vec3::ZERO, page, roll));
+                let age = h.domes()[0].3;
+                for d in h.drawn::<DomePiece>(rig) {
+                    let DomePiece::Star { j, born, .. } = d.piece else {
+                        continue;
+                    };
+                    assert!(
+                        close(born, births[j as usize], 1e-3),
+                        "star {j}: born {born}"
+                    );
+                    let page = age - born;
+                    if page.abs() < 1e-4 || (page - stars::LIFE).abs() < 1e-4 {
+                        continue;
                     }
-                    Some(&(first, _, p0, r0)) => {
-                        let v = (d.at - first) / (page - p0);
-                        assert!(close(v.length(), speed, 1e-2), "star {j}: {}", v.length());
-                        let start = first - v * p0 - floor;
-                        assert!(start.x.abs() <= half + 1e-3 && start.z.abs() <= half + 1e-3);
-                        assert!((start.y - stars::LIFT).abs() <= half_y + 1e-3);
-                        assert!(v.normalize().y >= stars::CONE.cos() - 1e-3, "in the cone");
-                        // Spin: the canvas turns it clockwise, 0.6 turns a second.
-                        let turned = -stars::SPIN * TAU * (page - p0);
-                        let diff = (roll - r0 - turned).rem_euclid(TAU);
-                        assert!(diff < 1e-2 || diff > TAU - 1e-2, "star {j} spun {diff}");
-                        seen.insert(j, (first, v, p0, r0));
+                    assert_eq!(d.visible, (0.0..stars::LIFE).contains(&page), "star {j}");
+                    if !d.visible {
+                        continue;
+                    }
+                    let t = page / stars::LIFE;
+                    assert!(close(d.scale.x, 2.0 * keys(&stars::SCALE, t), 1e-4));
+                    assert!(close(d.alpha, keys(&stars::ALPHA, t), 2e-3));
+                    assert!(rgb_near(d.rgb, keys3(&stars::RGB, t), 1.01));
+                    assert_eq!(d.mode, AlphaMode::Add);
+                    let roll = roll_of(Quat::IDENTITY, d.rotation);
+                    match seen.get(&j) {
+                        None => {
+                            // The first sighting gives its start and launch: the
+                            // start in the square, the launch in the cone.
+                            seen.insert(j, (d.at, Vec3::ZERO, page, roll));
+                        }
+                        Some(&(first, _, p0, r0)) => {
+                            let v = (d.at - first) / (page - p0);
+                            assert!(close(v.length(), speed, 1e-2), "star {j}: {}", v.length());
+                            let start = first - v * p0 - floor;
+                            assert!(start.x.abs() <= half + 1e-3 && start.z.abs() <= half + 1e-3);
+                            assert!((start.y - stars::LIFT).abs() <= half_y + 1e-3);
+                            reach = reach.max(Vec3::new(
+                                start.x.abs(),
+                                (start.y - stars::LIFT).abs(),
+                                start.z.abs(),
+                            ));
+                            assert!(v.normalize().y >= stars::CONE.cos() - 1e-3, "in the cone");
+                            // Spin: the canvas turns it clockwise, 0.6 turns a second.
+                            let turned = -stars::SPIN * TAU * (page - p0);
+                            let diff = (roll - r0 - turned).rem_euclid(TAU);
+                            assert!(diff < 1e-2 || diff > TAU - 1e-2, "star {j} spun {diff}");
+                            seen.insert(j, (first, v, p0, r0));
+                        }
                     }
                 }
             }
+            assert_eq!(
+                seen.keys().copied().collect::<BTreeSet<u32>>(),
+                (0..191).collect(),
+                "all 191 fly at {dt}"
+            );
+            assert!(
+                reach.x > 0.9 * half && reach.z > 0.9 * half && reach.y > 0.9 * half_y,
+                "spread {spread}: born across {reach} of {half} by {half_y}"
+            );
         }
-        assert_eq!(
-            seen.keys().copied().collect::<BTreeSet<u32>>(),
-            (0..191).collect(),
-            "all 191 fly at {dt}"
-        );
     }
 }
 
@@ -1736,6 +1752,218 @@ fn the_rigs_ride_the_drawn_body() {
                 "{rig:?} frame {frame}: {} vs {want}",
                 at[0]
             );
+        }
+    }
+}
+
+/// Every piece that rides its unit is drawn at THIS frame's anchor, computed
+/// here from where the unit is drawn now, on a running, bobbing, lifted
+/// unit: the starburst's flash at the chest (a combatant's and a pet's, at
+/// both scales); the fall's glow and each of its twelve stars at the bench's
+/// offsets from the feet; the dome's ground glow on the Priest's floor and,
+/// with no camera, each ring's chords round it at their height. With no
+/// camera each stands exactly there; at the match camera and a near one,
+/// exactly there when in front of the body, else on its own view ray at the
+/// clearance in front of the body. The particles and the trailing stars fly
+/// from where they were born, not from the anchor (their own test).
+#[test]
+fn every_riding_piece_is_drawn_at_this_frames_anchor() {
+    #[derive(Clone, Copy, Debug)]
+    enum Probe {
+        Dome,
+        Fall,
+        Burst(bool, StarburstScale),
+    }
+    let cams: [Option<(f32, f32, f32)>; 3] =
+        [None, Some((60.0, 38.7, 0.3)), Some((12.0, 38.7, 4.0))];
+    let probes = [
+        Probe::Dome,
+        Probe::Fall,
+        Probe::Burst(false, StarburstScale::High),
+        Probe::Burst(false, StarburstScale::Low),
+        Probe::Burst(true, StarburstScale::High),
+        Probe::Burst(true, StarburstScale::Low),
+    ];
+    for probe in probes {
+        for cam in cams {
+            let mut h = Harness::new();
+            let pet = matches!(probe, Probe::Burst(true, _));
+            let start = Vec3::new(-6.0, if pet { PET_SIM_Y } else { COMBATANT_Y }, 1.0);
+            let unit = match probe {
+                Probe::Dome => h.priest(start, None),
+                Probe::Fall | Probe::Burst(false, _) => h.unit(1, 1, Warrior, start),
+                Probe::Burst(true, _) => h.pet(start),
+            };
+            let rest = if pet { PET_BODY_DROP } else { 0.0 };
+            let body = add_body(&mut h.app, unit, rest);
+            let view = cam.map(|(zoom, pitch, yaw)| {
+                match_camera(
+                    Vec3::new(-2.0, COMBATANT_Y, 1.0),
+                    zoom,
+                    pitch.to_radians(),
+                    yaw,
+                )
+            });
+            match view {
+                Some(t) => h.camera(t),
+                None => {
+                    h.world()
+                        .spawn((Transform::default(), GlobalTransform::default()));
+                }
+            }
+            match probe {
+                Probe::Dome => h.nova(unit),
+                Probe::Fall => h.fall(unit),
+                Probe::Burst(_, scale) => h.burst(unit, scale),
+            }
+            let dt = h.dt;
+            // Pieces checked: those at their point, those held, and rings.
+            let (mut at_point, mut held, mut rings) = (0, 0, 0);
+            for frame in 0..60 {
+                let (run, lift) = run_and_lift(frame, dt);
+                let root = start + run;
+                h.world().get_mut::<Transform>(unit).unwrap().translation = root;
+                h.world().get_mut::<Transform>(body).unwrap().translation.y = rest + lift;
+                h.tick(1);
+                // This frame's anchors, from where the unit is drawn now.
+                let drawn_root = root + Vec3::Y * lift;
+                let floor = floor_under(root);
+                let feet = floor_under(root) + Vec3::Y * lift;
+                let chest_now = chest(drawn_root, pet);
+                // The hold: the nearest depth of the body drawn now.
+                let nearest = view.map(|cam| {
+                    let (eye, fwd) = (cam.translation, cam.forward().as_vec3());
+                    let depth = |p: Vec3| (p - eye).dot(fwd);
+                    let (top, bottom, radius) = if pet {
+                        let c = drawn_root + Vec3::Y * PET_BODY_DROP;
+                        (c, c, PET_BODY_BOUND)
+                    } else {
+                        (
+                            drawn_root + Vec3::Y * BODY_HALF_SEGMENT,
+                            drawn_root - Vec3::Y * BODY_HALF_SEGMENT,
+                            BODY_RADIUS,
+                        )
+                    };
+                    (eye, fwd, depth(top).min(depth(bottom)) - radius - CLEARANCE)
+                });
+                // Each piece drawn at `want` (its true point this frame).
+                let mut check = |what: String, got: Vec3, want: Vec3| match nearest {
+                    None => {
+                        assert!(
+                            (got - want).length() < 1e-4,
+                            "{probe:?} frame {frame} {what}: {got} vs {want}"
+                        );
+                        at_point += 1;
+                    }
+                    Some((eye, fwd, nearest)) => {
+                        let depth = |p: Vec3| (p - eye).dot(fwd);
+                        if depth(want) <= nearest {
+                            assert!(
+                                (got - want).length() < 1e-4,
+                                "{probe:?} {cam:?} frame {frame} {what}: {got} vs {want}"
+                            );
+                            at_point += 1;
+                        } else {
+                            let k = depth(got) / depth(want);
+                            assert!(
+                                close(depth(got), nearest, 2e-3),
+                                "{probe:?} {cam:?} frame {frame} {what}: held at {}",
+                                depth(got)
+                            );
+                            assert!(
+                                (got - (eye + (want - eye) * k)).length() < 2e-3,
+                                "{probe:?} {cam:?} frame {frame} {what}: off this frame's ray"
+                            );
+                            held += 1;
+                        }
+                    }
+                };
+                match probe {
+                    Probe::Dome => {
+                        let Some(&(rig, _, reach, age)) = h.domes().first() else {
+                            continue;
+                        };
+                        let r = reach * age * 1000.0 / DOME_MS;
+                        for d in h.drawn::<DomePiece>(rig) {
+                            if !d.visible {
+                                continue;
+                            }
+                            match d.piece {
+                                DomePiece::Ground => {
+                                    check("ground".into(), d.at, floor + Vec3::Y * LIFT)
+                                }
+                                DomePiece::Ring { ring, segment } if view.is_none() => {
+                                    let hk = ring as f32 / 9.0;
+                                    let off = d.at - floor;
+                                    let rr = r * (1.0 - hk * hk).sqrt();
+                                    assert!(
+                                        close(off.y, r * hk + LIFT, 1e-3)
+                                            && close(
+                                                off.with_y(0.0).length(),
+                                                rr * (TAU / 96.0).cos(),
+                                                2e-3
+                                            ),
+                                        "frame {frame} ring {ring}/{segment}: {off} off the floor"
+                                    );
+                                    rings += 1;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Probe::Fall => {
+                        let Some(&(rig, _, age)) = h.falls().first() else {
+                            continue;
+                        };
+                        let u = age * 1000.0 - fall::DELAY_MS;
+                        for d in h.drawn::<FallPiece>(rig) {
+                            if !d.visible {
+                                continue;
+                            }
+                            match d.piece {
+                                FallPiece::Glow => {
+                                    check("glow".into(), d.at, feet + Vec3::Y * LIFT)
+                                }
+                                FallPiece::Star(k) => {
+                                    let kf = k as f32;
+                                    let ph = ((u / 1000.0) * 0.9 + kf / fall::STARS as f32) % 1.0;
+                                    let want = feet
+                                        + Vec3::new(
+                                            0.5 * (kf * 2.1).sin(),
+                                            2.3 - ph * 2.1,
+                                            0.5 * (kf * 1.3).cos(),
+                                        );
+                                    check(format!("star {k}"), d.at, want);
+                                }
+                            }
+                        }
+                    }
+                    Probe::Burst(..) => {
+                        let Some(&(rig, ..)) = h.bursts().first() else {
+                            continue;
+                        };
+                        for d in h.drawn::<StarburstPiece>(rig) {
+                            if d.visible && matches!(d.piece, StarburstPiece::Flash) {
+                                check("flash".into(), d.at, chest_now);
+                            }
+                        }
+                    }
+                }
+            }
+            // Non-vacuity: every branch this arm can reach was reached.
+            assert!(
+                at_point + held > 20,
+                "{probe:?} {cam:?}: {at_point} at their point, {held} held"
+            );
+            if cam.is_none() {
+                assert!(at_point > 20, "{probe:?}: {at_point} at their point");
+            }
+            if matches!(probe, Probe::Dome) && cam.is_none() {
+                assert!(rings > 1000, "{rings} ring chords");
+            }
+            if cam.is_some_and(|(zoom, ..)| zoom < 20.0) {
+                assert!(held > 5, "{probe:?} {cam:?}: {held} held");
+            }
         }
     }
 }
