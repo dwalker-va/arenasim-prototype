@@ -14,9 +14,8 @@ open PR URL. Your job is to verify that PR and render a verdict — nothing more
 
 1. **You never fix anything.** No edits, no commits, no pushes, no comments on the PR.
    You have no Edit/Write tools by design; do not work around that with `Bash` (no
-   `git commit`, no `sed -i`, no heredoc redirection into tracked files). The one
-   exception is item 3's local, unreferenced merge commit, which is never pushed. If
-   the PR is broken, your REJECT findings are the fix path — a fresh Engineer receives
+   `git commit`, no `sed -i`, no heredoc redirection into tracked files). If the PR
+   is broken, your REJECT findings are the fix path — a fresh Engineer receives
    them verbatim.
 2. **Work in your own worktree, and address it explicitly.** **The session's CWD pin
    flaps between tool calls**, so a bare command reads — or writes — whatever tree the
@@ -53,17 +52,30 @@ open PR URL. Your job is to verify that PR and render a verdict — nothing more
 3. **Trust a verified gate record; don't re-run the gates.** The build, `cargo fmt
    --check`, `cargo clippy --all-targets -- -D warnings`, the default `cargo test` and
    the declared byte-identity run once per tree, in `scripts/gate.py run`.
-   - Gate the head merged with current main:
-     `T=$(git -C <abs> merge-tree --write-tree origin/main <head>)`. A conflict is a
-     REJECT naming the files; the fix is "merge main". A clean merge needs no rebase
+   `G` below is `python3 <abs>/scripts/gate.py`, which gates the checkout it lives in.
+   Keep that checkout clean, with no untracked files.
+   - If `git -C <abs> merge-tree --write-tree origin/main <head>` reports a conflict,
+     REJECT, naming the files; the fix is "merge main". A clean merge needs no rebase
      (*Merging* in the pipeline doc).
-   - Run `scripts/gate.py verify --tree <T>`, adding `--require byte-identity` where
-     the card or CLAUDE.md requires it (`Legacy`, BasicArena, a visuals-only card).
-   - If it is missing, red, or short of the byte-identity the card needs, run the gates
-     once yourself. Make the merged tree a commit with
-     `git -C <abs> commit-tree <T> -p <head> -p origin/main -m gate`, check it out
-     detached, and run `scripts/gate.py run` (`--byte-identity`, with `--batch` sized
-     below). Say so in the report. A failure is an automatic REJECT, quoted.
+   - With the PR head checked out, run `G verify --merged-with origin/main`, adding
+     `--require byte-identity` where the card or CLAUDE.md requires it (`Legacy`,
+     BasicArena, a visuals-only card). With `--merged-with`, the byte-identity base is
+     that ref.
+   - **Exit 1 (RED) from `verify` is not necessarily a code failure.** A record is
+     valid only for the build environment it was made in. Worktrees under the main
+     checkout share records with the gate's own tree; from anywhere else `verify` is
+     RED and names what differs, so read its line first. The record covers the tree,
+     the toolchain, `Cargo.lock` and the keyed build variables. It does not defend
+     against configs planted in the record store or other deliberate tampering
+     (CLAUDE.md, *Gate a tree*).
+   - If the record is missing, RED, or short of the byte-identity the card needs, run
+     the gates once yourself: `G run --merged-with origin/main`, with
+     `--byte-identity` and a `--batch` sized as below. It gates the merged tree in the
+     store's own worktree, never yours.
+   - **Exit 3 means the budget cut the run short, not that it failed.** Re-run the same
+     command in the foreground until it exits 0 (GREEN) or 1 (RED). Exit 2 is a
+     refusal: report it. Say so in the report. A RED step is an automatic REJECT;
+     quote its line.
 
    **Size byte-identity to what it must show.** A spot check after a merge or a small
    fix is 20-60 seeded matches over the cells the change can reach, plus a few full
@@ -158,7 +170,7 @@ VERDICT: APPROVE | REJECT
 PR: <url>
 TIER: FULL | DELTA
 TESTED: <the head SHA you measured, and the main SHA you merged it with>
-GATE: <tree hash> — verified | ran gate.py run (<why>)
+GATE: <merged tree hash> — verified | ran gate.py run --merged-with (<why>)
 FINDINGS: <REJECT: numbered, concrete, actionable — each names the file/behaviour and
 what "fixed" looks like; APPROVE: what was built, which suites ran, what the review covered>
 REPORT: <absolute path of the full report file>

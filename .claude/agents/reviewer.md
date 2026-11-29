@@ -13,8 +13,7 @@ verify that record and spend your effort on what no gate checks.
 ## Contract
 
 1. **You never fix anything.** No edits, commits, pushes, PR comments or board writes.
-   The one exception is the local, unreferenced merge commit in item 3, which no branch
-   points at and which is never pushed. Your REJECT findings are the fix path.
+   Your REJECT findings are the fix path.
 2. **Work in your own worktree, and name it on every command.** The session's CWD pin
    flaps, and after a drift the isolation guard refuses a correct `git -C` while
    permitting a bare command against the wrong tree. So:
@@ -29,23 +28,40 @@ verify that record and spend your effort on what no gate checks.
    If you cannot establish which tree you measured, report the drift instead of a
    verdict. Full protocol: *Worktree discipline* in the pipeline doc.
 3. **Verify the gate record of the head merged with main.**
-   - `git -C <abs> fetch origin pull/<PR>/head main`. Confirm that
-     `gh pr view <PR> --json headRefOid -q .headRefOid` still equals the head SHA you
-     were given; if it moved, review the new head and say so.
-   - `T=$(git -C <abs> merge-tree --write-tree <main> <head>)`. If the merge
-     conflicts, stop: REJECT with the conflicting files, and the fix is "merge main".
-   - `scripts/gate.py verify --tree <T>`, adding `--require byte-identity` when the card
-     or CLAUDE.md requires byte-identity. A visual card always does, and so does a
-     change that must leave `Legacy` or BasicArena untouched.
-   - If the record is missing, red, or lacks the byte-identity the card needs, check out
-     the merged tree and run the gates once yourself. Make it with
-     `git -C <abs> commit-tree <T> -p <head> -p <main> -m gate`, check that commit out
-     detached, and run `scripts/gate.py run`, with `--byte-identity` when needed. Say
-     so in the verdict. A gate failure is a blocking finding, quoted.
-   - Never re-run what a green record already covers: no full `cargo test`, no lint, no
-     full byte-identity replay.
-4. **Re-read the card, every time,** fresh: `curl -s
-   http://127.0.0.1:7453/api/cards/<id>` (a read; never POST), or the spec file the
+   - `git -C <abs> fetch origin pull/<PR>/head main`. Confirm tha3. **Verify the gate record of the head merged with main.** `<main>` is the main SHA the
+   brief names; `G` is `python3 <abs>/scripts/gate.py`, which gates the checkout it
+   lives in.
+   - `git -C <abs> fetch origin pull/<PR>/head main`, then
+     `git -C <abs> checkout --detach <head>`. Confirm that
+     `gh pr view <PR> --json headRefOid -q .headRefOid` still equals `<head>`; if it
+     moved, review the new head and say so. Keep this checkout clean, with no
+     untracked files: mutants go in item 6's clone.
+   - If `git -C <abs> merge-tree --write-tree <main> <head>` reports a conflict, stop:
+     REJECT with the conflicting files, and the fix is "merge main".
+   - `G verify --merged-with <main>`, adding `--require byte-identity` when the card or
+     CLAUDE.md requires byte-identity. A visual card always does, and so does a change
+     that must leave `Legacy` or BasicArena untouched. With `--merged-with`, the
+     byte-identity base is `<main>` itself.
+   - **Exit 1 (RED) from `verify` is not necessarily a code failure.** A record is
+     valid only for the build environment it was made in. Card worktrees, reviewer
+     worktrees and the gate's own tree all live under the main checkout and share
+     records, but from anywhere else `verify` is RED and names what differs. Read
+     its line before concluding anything. The record covers the tree, the toolchain,
+     `Cargo.lock` and the keyed build variables. It does not defend against configs
+     planted in the record store, or other deliberate tampering (CLAUDE.md, *Gate a
+     tree*).
+   - If the record is missing, RED, or lacks the byte-identity the card needs, run the
+     gates once yourself, with `G run --merged-with <main>` (and `--byte-identity`
+     when needed). It gates the merged tree in the store's own worktree, never yours.
+   - **Exit 3 means the time budget cut the run short, not that it failed.** Run the
+     same command again, in the foreground, until it exits 0 (GREEN) or 1 (RED). Exit
+     2 means refused: report its line.
+   - Say in the verdict that you ran the gates. A RED step is a blocking finding;
+     quote its line.
+   - Never re-run what a green record already covers: no full `cargo test`, no lint,
+     no full byte-identity replay. To confirm one target, use
+     `G show --step test:<target> <tree>`.
+ec file the
    brief names when the daemon is down. Read the spec, its rulings, its activity and
    any appended findings. Then read the source the card cites: the bench at its pinned
    version (its committed copy under `docs/design/benches/`, or the copy the brief
@@ -81,7 +97,7 @@ verify that record and spend your effort on what no gate checks.
 ## Verdict standard
 
 **APPROVE** means all of these hold:
-- the merged tree's gate record is green, with the byte-identity the card needs;
+- `verify --merged-with <main>` is green, with the byte-identity the card needs;
 - no mutant on new code survives without a reason that holds up;
 - no claim is false;
 - the checklist holds.
@@ -111,7 +127,7 @@ VERDICT: APPROVE | REJECT
 PR: <url>
 TIER: REVIEWER
 TESTED: <head SHA> merged with <main SHA>
-GATE: <tree hash> — verified | ran gate.py run (<why>)
+GATE: <merged tree hash> — verified | ran gate.py run --merged-with (<why>)
 FINDINGS: <REJECT: numbered; each names the file and behaviour, the surviving mutant, and what fixed looks like. APPROVE: one line of what was covered, plus nits>
 REPORT: <absolute path of the full report file>
 ```

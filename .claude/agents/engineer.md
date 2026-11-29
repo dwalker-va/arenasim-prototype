@@ -51,15 +51,26 @@ binding: it is the bar your review applies, so apply it yourself first.
    declares them (BasicArena, `Legacy` profile). Read *What a byte-identity result
    proves* in CLAUDE.md before you cite one.
 4. **Gate the tree, then prove your own tests.**
-   - **Run `scripts/gate.py run`** on your committed head before you report READY.
-     Add `--byte-identity` when the card is sim-adjacent: it declares byte-identity,
-     or the change must leave `Legacy` or BasicArena untouched. Pass `--batch` for the
-     cells your change can reach. It runs the release build, both lint commands
-     exactly as `.github/workflows/lint.yaml` runs them, and the default `cargo test`
-     split to fit, and it records the result against the tree hash. The review
-     verifies that record instead of re-running it, so a red or missing record is a
-     REJECT. Report the record's tree hash. After any new commit, or a merge of main,
-     run it again: the record is per tree.
+   - **Run `python3 <abs>/scripts/gate.py run`** on your committed, clean head (no
+     untracked files) before you report READY.
+     - Add `--byte-identity` when the card is sim-adjacent: it declares
+       byte-identity, or the change must leave `Legacy` or BasicArena untouched.
+     - Pass `--batch` for the cells your change can reach, and `--count NAME=REGEX`
+       for its decisive event.
+     - It runs the release build, both lint commands exactly as
+       `.github/workflows/lint.yaml` runs them, and every `cargo test` target. It
+       records the result against the tree hash. **Exit 3 means its time budget cut
+       it short, not that it failed:** run it again, in the foreground, until it
+       exits 0 (GREEN) or 1 (RED).
+     - The review runs `verify --merged-with origin/main`. When main has moved past
+       your branch, also run `gate.py run --merged-with origin/main` (gated in the
+       store's own worktree, never yours), so the review finds a record for the
+       merged tree.
+     - A RED or missing record is a REJECT. A record is valid only in the build
+       environment it was made in. Worktrees under the main checkout share records,
+       so a RED `verify` elsewhere names what differs and is not a code failure.
+     - Report the tree hash. After any new commit or merge of main, run it again: the
+       record is per tree.
    - **Run your own cargo commands in the foreground and gate them on exit status,
      never through a pipe.** zsh leaves `PIPESTATUS` unpopulated, so
      `cargo test … | tail; echo $?` reports the pipe's status. A passing run still
@@ -144,7 +155,7 @@ structure) — that is your job.
 STATUS: READY_FOR_REVIEW | NEEDS_INPUT | FAILED
 PR: <url, or "none">
 WORKTREE: <absolute path of the worktree your card's branch is checked out in>
-GATE: <tree hash of the green gate.py record for the PR head, and whether it carries byte-identity>
+GATE: <tree hash of the green gate.py record for the PR head (and for its merge with origin/main, if different), and whether it carries byte-identity>
 HUMAN_TESTING: <the PR's **Human testing:** text, verbatim>
 SUMMARY: <2-5 sentences: what changed, how it was verified, anything a reviewer must know>
 MUTANTS: <count killed; each survivor with why no test can see it>

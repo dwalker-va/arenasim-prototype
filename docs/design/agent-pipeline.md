@@ -444,8 +444,8 @@ Cards run in parallel. A PR does not rebase just because main moved.
 
 - **Default.** When `git merge-tree` against current main is clean, the review
   verifies the gate record of that merged tree
-  (`scripts/gate.py verify --tree "$(git merge-tree --write-tree <main> <head>)"`),
-  and the orchestrator merges with a merge commit
+  (`scripts/gate.py verify --merged-with origin/main`, on the PR head), and the
+  orchestrator merges with a merge commit
   (`gh pr merge --merge --match-head-commit <full sha>`). Nothing is re-swept.
 - **The merged tree's record includes Lint's two commands** — `cargo fmt --check` and
   `cargo clippy --all-targets -- -D warnings`, as `.github/workflows/lint.yaml` runs
@@ -464,7 +464,7 @@ Cards run in parallel. A PR does not rebase just because main moved.
   of main, docs or comments, the orchestrator checks the diff itself before merging.
   It diffs the head against `git merge-tree` of the last tested tree with current
   main, confirms the delta is what the engineer said, verifies the gate record of the
-  merged tree, and merges with no review agent. A round that changes rule code gets
+  merged tree (`gate.py verify --merged-with origin/main`), and merges with no review agent. A round that changes rule code gets
   the review its tier names, at DELTA scope (*Review tiers*, below).
 - **Check for attribution lines before every merge:** `git log --format=%B
   origin/main..<head>` and the PR body, for `Claude-Session:`, `Co-Authored-By` or
@@ -660,10 +660,16 @@ next brief.
 | A visual or tooling card whose tests use the shared probe helpers | Reviewer (`.claude/agents/reviewer.md`); it may run on a smaller model |
 | A test-only, comment-only, or merge-only round | Orchestrator self-check (*Merging*, "check a small round yourself") |
 
-- **Every tier trusts the gate record.** The Engineer runs `scripts/gate.py run` (AS-516)
-  on its head, and the review runs `scripts/gate.py verify --tree <merged tree>`. Gates
-  are re-run only where that record is missing, red, or short of the byte-identity the
-  card needs, and the verdict says so.
+- **Every tier trusts the gate record.** The Engineer runs `scripts/gate.py run`
+  (AS-516) on its head, and on the head merged with main when main has moved. The review
+  runs `scripts/gate.py verify --merged-with origin/main`.
+  - Gates are re-run only where that record is missing, RED, or short of the
+    byte-identity the card needs, with `run --merged-with origin/main`. The verdict
+    says so.
+  - Exit 3 is a budget cut: re-run until 0 or 1.
+  - A record holds only in the build environment it was made in. Worktrees under the
+    main checkout share records; anywhere else, `verify` is RED and names what
+    differs. That RED is an environment mismatch, not a code failure.
 - **Scope is separate from tier.** A card's first round, and any round that changes rule
   code, is reviewed in full. A later round that fixes named findings is reviewed at
   DELTA scope: the findings, mutants on the changed code, the merged tree's record and a

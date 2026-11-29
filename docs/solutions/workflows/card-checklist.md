@@ -41,8 +41,10 @@ CLAUDE.md still binds wherever it says more. Roles: `.claude/agents/`. Pipeline:
 9. **Never re-pin a stale seed;** migrate the probe (CLAUDE.md, *Test an AI decision*).
    A new AI decision rule gets a paired scene test. *User decision, 2026-10-12.*
 10. **Gate the head merged with main,** not the head alone:
-    `scripts/gate.py verify --tree "$(git merge-tree --write-tree origin/main <head>)"`.
-    *AS-366: the merge broke the probe build.*
+    `scripts/gate.py verify --merged-with origin/main`; with no green record,
+    `run --merged-with origin/main`, re-run while it exits 3 (budget cut). A RED
+    `verify` outside the main checkout's worktrees is an environment mismatch it names,
+    not a code failure. *AS-366: the merge broke the probe build.*
 
 ## Opt-in suites by diff
 
@@ -55,7 +57,7 @@ CLAUDE.md still binds wherever it says more. Roles: `.claude/agents/`. Pipeline:
 | `class_ai/peel.rs`, a peel step, `situation::Play` | `--release --test peel_play_probe -- --ignored` |
 | `class_ai/burst.rs`, `cast_guard::fits_window` | `--release --test burst_play_probe -- --ignored` |
 | `class_ai/chain.rs`, `cast_guard::hold_lands_after` | `--release --test cc_lifecycle_probe -- --ignored` |
-| systems under `src/states/play_match/` | confirm `registration_audit` passed in the record |
+| systems under `src/states/play_match/` | `scripts/gate.py show --step test:registration_audit <tree>` exits 0 |
 | `maps.ron` | `--release --test arena_layout_snapshot -- --ignored` |
 | a harnessed `draw_*` or its mock data | its `--ignored` snapshot suite, re-blessed in the same commit |
 
