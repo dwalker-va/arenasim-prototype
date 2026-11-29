@@ -573,7 +573,10 @@ def build_env(repo_path, env=None):
     The detail is the build-affecting variables and every cargo config file
     cargo would read for this checkout: `.cargo/config[.toml]` in it and in
     each parent, then `$CARGO_HOME`'s. Files count by CONTENT, nearest first,
-    so two checkouts reading the same configs agree.
+    and a content already counted is not counted again: a worktree under the
+    main checkout reads its own tracked `.cargo/config.toml` and main's copy
+    of it, the main checkout reads one, and the settings are the same. So a
+    record made in one verifies from the other.
     """
     env = os.environ if env is None else env
     vars_ = {k: v for k, v in sorted(env.items())
@@ -595,7 +598,11 @@ def build_env(repo_path, env=None):
                 seen.add(f)
                 found.append({"path": f, "sha256": file_sha256(f)})
     detail = {"vars": vars_, "configs": found}
-    key = json.dumps({"vars": vars_, "configs": [c["sha256"] for c in found]}, sort_keys=True)
+    distinct = []
+    for c in found:
+        if c["sha256"] not in distinct:
+            distinct.append(c["sha256"])
+    key = json.dumps({"vars": vars_, "configs": distinct}, sort_keys=True)
     return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16], detail
 
 
@@ -610,7 +617,15 @@ def env_difference(before, now):
             parts.append("%s %r -> %r" % (k, a, b))
     a = [(c["path"], c["sha256"][:8]) for c in before["configs"]]
     b = [(c["path"], c["sha256"][:8]) for c in now["configs"]]
-    if [h for _, h in a] != [h for _, h in b]:
+
+    def contents(cs):
+        out = []
+        for _, h in cs:
+            if h not in out:
+                out.append(h)
+        return out
+
+    if contents(a) != contents(b):
         parts.append("cargo config %s -> %s" % (
             ", ".join(p for p, _ in a) or "none", ", ".join(p for p, _ in b) or "none"))
     return "; ".join(parts) or "no difference"

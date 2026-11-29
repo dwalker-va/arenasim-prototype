@@ -1189,6 +1189,18 @@ class BuildEnvironment(GateCase):
         r = self.gate("verify")
         self.assertEqual(r.code, 0, r)
 
+    def test_an_identical_config_read_twice_is_the_same_environment(self):
+        # main/ holds a config; a worktree under it holds the same tracked file.
+        content = "[target.wasm32-unknown-unknown]\nrustflags = ['--cfg=wasm_js']\n"
+        main = os.path.join(self.tmp, "m")
+        wt = os.path.join(main, "wt")
+        self.write(".cargo/config.toml", content, repo=main)
+        self.write(".cargo/config.toml", content, repo=wt)
+        env = {"CARGO_HOME": os.path.join(self.tmp, "cargo-home")}
+        self.assertEqual(gate.build_env(main, env)[0], gate.build_env(wt, env)[0])
+        self.write(".cargo/config.toml", content + "# local\n", repo=wt)
+        self.assertNotEqual(gate.build_env(main, env)[0], gate.build_env(wt, env)[0])
+
     def test_a_profile_variable_changes_the_key(self):
         self.run_green()
         self.setenv("CARGO_PROFILE_RELEASE_LTO", "true")
