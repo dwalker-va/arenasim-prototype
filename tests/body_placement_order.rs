@@ -37,7 +37,7 @@ use arenasim::states::{GameState, StatesPlugin};
 
 /// Every `BodyPlacement` system, by name. Adding one, or taking one out, is an
 /// edit here: membership is a judgement the schedule cannot make for itself.
-const PLACEMENTS: [&str; 22] = [
+const PLACEMENTS: [&str; 25] = [
     "place_shield_cards",
     "place_vengeance_hands",
     "place_shadow_hands",
@@ -58,6 +58,9 @@ const PLACEMENTS: [&str; 22] = [
     "place_ua_states",
     "place_mana_funnel_stars",
     "billboard_heal_impacts",
+    "place_holy_nova_domes",
+    "place_holy_star_falls",
+    "place_holy_starbursts",
     "place_medallion_ribbons",
     "place_anchored_crescents",
 ];
@@ -351,7 +354,7 @@ fn no_hold_runs_in_update() {
 /// effect's probe harness restates in its own chain, so only this sees it
 /// dropped. `Update` systems all run before `PostUpdate`'s, so an ordering
 /// between the two schedules is the schedule's and is not listed.
-const ORDERINGS: [(&str, &str, &str); 36] = [
+const ORDERINGS: [(&str, &str, &str); 39] = [
     (
         "handle_camera_input",
         "update_camera_position",
@@ -521,6 +524,21 @@ const ORDERINGS: [(&str, &str, &str); 36] = [
         "spawn_blessed_recovery_bursts",
         "update_blessed_recovery_bursts",
         "a burst ages from the frame it lands",
+    ),
+    (
+        "spawn_holy_starbursts",
+        "animate_holy_starbursts",
+        "a starburst ages from the frame it lands, and its ager owns its end",
+    ),
+    (
+        "spawn_holy_starbursts",
+        "tick_hit_flinch",
+        "a reflect's wound dip renders on the landing frame",
+    ),
+    (
+        "spawn_holy_star_falls",
+        "animate_holy_star_falls",
+        "a fall ages from the frame it lands, and its ager owns its end",
     ),
     (
         "update_cc_rigs",
