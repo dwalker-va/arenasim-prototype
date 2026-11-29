@@ -3,12 +3,14 @@
 //!
 //! From the client data joined in
 //! `docs/design/2026-10-29-trinket-effects-client-data.md` §3, §4, §6 and §8
-//! (AS-338, on branch `card/AS-338-trinket-visuals`): every one is a one-shot
-//! on the moment its buff lands — an on-use fires, or the Dragonspine procs —
-//! and none has a state, in the client or here. The buff bar's icon carries
-//! the duration. Each is routed by its buff's NAME to its one-shot in place of
-//! the aura band ([`TrinketOneShotKind::for_aura`], through
-//! `AuraApplyRoute::for_instance`).
+//! (AS-338; its bench is `docs/design/benches/2026-10-29-trinket-effects-bench.html`):
+//! every one is a one-shot on the moment its buff lands — an on-use fires, or
+//! the Dragonspine procs — and none has a state, in the client or here. The
+//! buff bar's icon carries the duration. Each is routed by its buff's NAME to
+//! its one-shot in place of the aura band
+//! ([`TrinketOneShotKind::for_aura`], through `AuraApplyRoute::for_instance`).
+//! Darkmoon Card: Blue Dragon's buff draws nothing in the world: the user's
+//! AS-338 ruling is "icon only" (`AuraApplyOwner::IconOnly`).
 //!
 //! Played as the signed-off Trinket Effects Bench draws them
 //! ([`TRINKET_BENCH`], version id [`TRINKET_BENCH_VERSION`], the "Signed off"
@@ -95,9 +97,10 @@ use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 
 use super::aura_band::AuraApplyLedger;
 use super::body_hold::{held_in, BodyCapsule, BodyHold, HoldDisjoint, HoldView};
-use super::druid_heals::{keyed, keyed_color};
+use super::druid_heals::{keyed, keyed_color, BODY_CENTRE_ABOVE_FLOOR};
 use super::heal_cast::{flash_hands_of_kind, HealCastAssets};
 use super::sand_legibility::linear_level;
+use super::school_impact::IMPACT_HEAD_Y;
 use super::shield::PWS_CLIENT_TO_RIG;
 use crate::states::play_match::components::*;
 
@@ -124,11 +127,8 @@ pub struct TrinketLayer {
 }
 
 // Talisman of Ephemeral Power — Ephemeral Power 23271, visual 969:
-// amplifymagic_impact_base.m2, 2.5 s. small: off; motes: off; band: off.
-pub const TALISMAN_HANDS: TrinketLayer = TrinketLayer {
-    gain: 1.0,
-    blend: TrinketBlend::Add,
-};
+// amplifymagic_impact_base.m2, 2.5 s. hands: on (the engine's Arcane launch
+// at its shipped values, [`trinket_hands`]); small: off; motes: off; band: off.
 pub const TALISMAN_FLOOR: TrinketLayer = TrinketLayer {
     gain: 0.5,
     blend: TrinketBlend::Blend { level: 0.6 },
@@ -138,11 +138,8 @@ pub const TALISMAN_COLUMN: TrinketLayer = TrinketLayer {
     blend: TrinketBlend::Blend { level: 0.6 },
 };
 // Earthstrike — Earthstrike 25891, visual 3160: aspectwolf_impact_head.m2,
-// 0.67 s. band: off.
-pub const EARTHSTRIKE_HANDS: TrinketLayer = TrinketLayer {
-    gain: 1.0,
-    blend: TrinketBlend::Add,
-};
+// 0.67 s. hands: on (the engine's Nature launch at its shipped values,
+// [`trinket_hands`]); band: off.
 pub const EARTHSTRIKE_WOLF: TrinketLayer = TrinketLayer {
     gain: 1.0,
     blend: TrinketBlend::Blend { level: 0.6 },
@@ -182,13 +179,9 @@ pub const DRAGONSPINE_MOTES: TrinketLayer = TrinketLayer {
 pub const TRINKET_R: f32 = PWS_CLIENT_TO_RIG;
 /// A floor card's height above the floor (the bench's `FLOOR_Y`).
 pub const TRINKET_FLOOR_Y: f32 = 0.03;
-/// The body's centre above the floor, and the foot of its capsule — the
-/// bench's `pos.y - BODY_HALF`, its base attachment — 0.25 under it.
-pub const TRINKET_BODY_CENTRE: f32 = 1.0;
-pub const TRINKET_BASE: f32 = TRINKET_BODY_CENTRE - 1.25;
-/// The head attachment above the body's centre (the bench's `HEAD_Y`,
-/// `IMPACT_HEAD_Y`).
-pub const TRINKET_HEAD_Y: f32 = 1.05;
+/// The foot of the body's capsule — the bench's `pos.y - BODY_HALF`, its
+/// base attachment — 1.25 under the body's centre, so 0.25 under the floor.
+pub const TRINKET_BASE: f32 = BODY_CENTRE_ABOVE_FLOOR - 1.25;
 /// How much nearer the later of two layers sharing a place stands.
 pub const TRINKET_SORT_NUDGE: f32 = 0.002;
 /// The wedges a disc is cut into.
@@ -517,7 +510,7 @@ pub fn trinket_piece_frame(piece: TrinketPieceId, age: f32) -> Option<TrinketPie
             if ms >= 667.0 {
                 return None;
             }
-            let head = TRINKET_BODY_CENTRE + TRINKET_HEAD_Y + 1.03 * TRINKET_R;
+            let head = BODY_CENTRE_ABOVE_FLOOR + IMPACT_HEAD_Y + 1.03 * TRINKET_R;
             let (half, color, weight) = if q == 0 {
                 (
                     0.175 * keyed(&[(0.0, 1.0), (167.0, 3.56), (667.0, 0.58)], ms),

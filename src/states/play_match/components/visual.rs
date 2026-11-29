@@ -1180,6 +1180,18 @@ pub const KISS_OF_THE_SPIDER_AURA: &str = "Kiss of the Spider";
 /// (`ProcConfig::aura`).
 pub const DRAGONSPINE_TROPHY_AURA: &str = "Dragonspine Trophy";
 
+/// Darkmoon Card: Blue Dragon's mana-regeneration proc, named after its item.
+pub const DARKMOON_CARD_BLUE_DRAGON_AURA: &str = "Darkmoon Card: Blue Dragon";
+
+/// Whether an aura of `aura_type` named `name` is Blue Dragon's proc: the
+/// one predicate its routing and the lands-silently audit ask. Neither of its
+/// spells has a `SpellXSpellVisual` row in either client, and the user ruled
+/// it icon only (AS-338, `docs/design/2026-10-29-trinket-effects-client-data.md`,
+/// *Rulings*).
+pub fn is_blue_dragon(aura_type: AuraType, name: &str) -> bool {
+    aura_type == AuraType::ManaRegenIncrease && name == DARKMOON_CARD_BLUE_DRAGON_AURA
+}
+
 /// The one-shot a trinket's buff plays on its wearer the moment it lands
 /// (AS-433, `rendering/effects/trinket_oneshots.rs`). None has a state, in
 /// the client or here: the buff bar's icon carries the duration. Each owns its
@@ -2549,6 +2561,13 @@ pub enum AuraApplyOwner {
     /// ([`TrinketOneShotKind::for_aura`]), because their types are shared with
     /// buffs that keep the band.
     TrinketOneShot,
+    /// An aura whose whole visual is its buff-bar icon: nothing in the world,
+    /// not even the band. Darkmoon Card: Blue Dragon's proc
+    /// ([`is_blue_dragon`]), by the user's AS-338 ruling ("icon only";
+    /// `docs/design/2026-10-29-trinket-effects-client-data.md`, *Rulings*).
+    /// Owned per aura NAME, because its type (`ManaRegenIncrease`) is shared
+    /// with buffs that keep the band.
+    IconOnly,
 }
 
 impl AuraApplyRoute {
@@ -2563,8 +2582,9 @@ impl AuraApplyRoute {
     /// ([`PAIN_SUPPRESSION_AURA`]), Priest Silence by its breath
     /// ([`SILENCE_AURA`]), Expose Armor by its crest
     /// ([`EXPOSE_ARMOR_AURA`]), Hemorrhage by its strike's bleed spray
-    /// ([`HEMORRHAGE_AURA`]) and the four trinket buffs by their one-shots
-    /// ([`TrinketOneShotKind::for_aura`]); every other aura routes by its type
+    /// ([`HEMORRHAGE_AURA`]), the four trinket buffs by their one-shots
+    /// ([`TrinketOneShotKind::for_aura`]) and Blue Dragon's proc by its icon
+    /// alone ([`is_blue_dragon`]); every other aura routes by its type
     /// ([`Self::for_aura`]). The renderers ask this — the band, and the
     /// Repentance swirl to find its incapacitate.
     pub fn for_instance(aura_type: AuraType, name: &str) -> Self {
@@ -2592,6 +2612,8 @@ impl AuraApplyRoute {
             AuraApplyRoute::Owned(AuraApplyOwner::BleedSpray)
         } else if TrinketOneShotKind::for_aura(aura_type, name).is_some() {
             AuraApplyRoute::Owned(AuraApplyOwner::TrinketOneShot)
+        } else if is_blue_dragon(aura_type, name) {
+            AuraApplyRoute::Owned(AuraApplyOwner::IconOnly)
         } else {
             Self::for_aura(aura_type)
         }

@@ -1387,12 +1387,13 @@ fn item_buff_visual(buff: &Aura) -> Option<&'static str> {
 const ON_USE_GENERIC_UNTIL: &[(ItemId, &str)] = &[];
 
 /// On-use buffs that keep the generic band by ruling, not pending a card:
-/// (item, the card that ruled it, why). No design doc records these rulings,
-/// so each cites its card.
+/// (item, the card that ruled it, why), the why naming where the ruling is
+/// recorded.
 const ON_USE_BAND_BY_RULING: &[(ItemId, &str, &str)] = &[(
     ItemId::DiamondFlask,
     "AS-338",
-    "the user ruled the Flask keeps the aura band rather than a one-shot of its own",
+    "Rulings (user, 2026-10-29) in docs/design/2026-10-29-trinket-effects-client-data.md: \
+     \"Diamond Flask: the aura band only\"",
 )];
 
 /// The generic-band debt: the members `judge` draws with [`GENERIC_BAND`]
@@ -1549,18 +1550,20 @@ fn on_use_lands_nothing_silently() {
 // built by `ProcConfig::aura`, so this family scans `items.ron` for every
 // proc whose effect is a buff (the extra swing is its own family, below).
 // Its judge is the on-use family's: the one-shot the buff's name owns, or the
-// generic band.
+// generic band, or nothing when the buff's icon is its whole visual.
 
 /// The proc buffs whose landing plays a one-shot of its own (AS-433). Every
-/// other proc buff is drawn by the generic band.
+/// other proc buff is drawn by the generic band, or silent by ruling.
 const PROC_BUFF_ONE_SHOTS: &[ItemId] = &[ItemId::DragonspineTrophy];
 
-/// Proc buffs that keep the generic band by ruling: (item, card, why).
-const PROC_BUFF_BAND_BY_RULING: &[(ItemId, &str, &str)] = &[(
-    ItemId::DarkmoonCardBlueDragon,
-    "AS-338",
-    "Blue Dragon's spells have no SpellXSpellVisual row in either client; the user ruled it the icon and the band",
-)];
+/// Proc buffs that land nothing in the world by ruling: the icon is the
+/// whole visual.
+const PROC_BUFF_SILENT_BY_DESIGN: &[SilentByDesign<ItemId>] = &[SilentByDesign {
+    ability: ItemId::DarkmoonCardBlueDragon,
+    doc: "docs/design/2026-10-29-trinket-effects-client-data.md",
+    reason: "Rulings (user, 2026-10-29): \"Blue Dragon: icon only\". Neither of its spells \
+             has a SpellXSpellVisual row in either client (§9), so it draws no band either",
+}];
 
 fn proc_buff_visual(items: &ItemDefinitions, id: ItemId) -> Option<&'static str> {
     let item = items.get_unchecked(&id);
@@ -1578,22 +1581,33 @@ fn scan_proc_buffs() -> (BTreeSet<ItemId>, ItemDefinitions) {
     (members, items)
 }
 
-/// Every proc buff lands something, the one-shots are exactly the ones
-/// named, and a buff ruled to keep the band is drawn by it.
+/// Every proc buff lands something except exactly those silent by ruling, and
+/// the one-shots are exactly the ones named.
 #[test]
 fn proc_buffs_land_nothing_silently() {
     let (members, items) = scan_proc_buffs();
+    if let Err(e) = check_rulings("proc-buff", PROC_BUFF_SILENT_BY_DESIGN).and(check_sorted(
+        "proc-buff",
+        "silent-by-design list",
+        PROC_BUFF_SILENT_BY_DESIGN.iter().map(|r| r.ability),
+    )) {
+        panic!("{e}");
+    }
     for id in PROC_BUFF_ONE_SHOTS
         .iter()
-        .chain(PROC_BUFF_BAND_BY_RULING.iter().map(|(id, _, _)| id))
+        .chain(PROC_BUFF_SILENT_BY_DESIGN.iter().map(|r| &r.ability))
     {
         assert!(members.contains(id), "{id:?} is not a proc buff");
     }
+    let listed: Vec<(ItemId, &str)> = PROC_BUFF_SILENT_BY_DESIGN
+        .iter()
+        .map(|r| (r.ability, r.doc))
+        .collect();
     let judged = check_judged(
         "proc-buff",
         &members,
         |id| proc_buff_visual(&items, id),
-        &[],
+        &listed,
     );
     if let Err(e) = judged {
         panic!("{e}");
@@ -1601,17 +1615,13 @@ fn proc_buffs_land_nothing_silently() {
     let one_shots: BTreeSet<ItemId> = members
         .iter()
         .copied()
-        .filter(|id| proc_buff_visual(&items, *id) != Some(GENERIC_BAND))
+        .filter(|id| proc_buff_visual(&items, *id).is_some_and(|visual| visual != GENERIC_BAND))
         .collect();
     assert_eq!(
         one_shots,
         PROC_BUFF_ONE_SHOTS.iter().copied().collect::<BTreeSet<_>>(),
         "the proc buffs with a one-shot of their own"
     );
-    for (id, card, why) in PROC_BUFF_BAND_BY_RULING {
-        assert!(card.starts_with("AS-") && !why.trim().is_empty());
-        assert_eq!(proc_buff_visual(&items, *id), Some(GENERIC_BAND), "{id:?}");
-    }
 }
 
 // ── family: triggered absorbs (items) ───────────────────────────────────────

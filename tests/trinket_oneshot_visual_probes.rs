@@ -294,7 +294,7 @@ fn want(piece: TrinketPieceId, ms: f32) -> Option<Want> {
                 return None;
             }
             let u = page / 0.4;
-            let (offset, rise) = trinket_mote_launch(j);
+            let (offset, rise) = bench_mote_launch(j);
             let rad = keys(&[(0.0, 0.12), (0.5, 0.2), (1.0, 0.08)], u) * R;
             let ch = |c: [f32; 3]| keys(&[(0.0, c[0]), (0.5, c[1]), (1.0, c[2])], u) / 255.0;
             let rgb = [
@@ -745,14 +745,23 @@ fn each_trinket_buff_routes_to_its_one_shot_and_its_siblings_keep_the_band() {
         AuraApplyRoute::for_instance(AuraType::SpellPowerIncrease, "Earthstrike"),
         AuraApplyRoute::Band
     );
-    for id in [ItemId::DiamondFlask, ItemId::DarkmoonCardBlueDragon] {
-        let buff = item_buff(&items, id);
-        assert_eq!(
-            AuraApplyRoute::for_instance(buff.effect_type, &buff.ability_name),
-            AuraApplyRoute::Band,
-            "{id:?} keeps the band (AS-338)"
-        );
-    }
+    // The AS-338 rulings: the Diamond Flask the aura band only, Blue Dragon
+    // its icon only (nothing in the world); Blue Dragon's type by another
+    // name keeps the band.
+    let flask = item_buff(&items, ItemId::DiamondFlask);
+    assert_eq!(
+        AuraApplyRoute::for_instance(flask.effect_type, &flask.ability_name),
+        AuraApplyRoute::Band
+    );
+    let dragon = item_buff(&items, ItemId::DarkmoonCardBlueDragon);
+    assert_eq!(
+        AuraApplyRoute::for_instance(dragon.effect_type, &dragon.ability_name),
+        AuraApplyRoute::Owned(AuraApplyOwner::IconOnly)
+    );
+    assert_eq!(
+        AuraApplyRoute::for_instance(dragon.effect_type, "Mana Spring Totem"),
+        AuraApplyRoute::Band
+    );
 }
 
 // ── Spawn ───────────────────────────────────────────────────────────────────
@@ -789,14 +798,15 @@ fn each_landing_plays_its_one_shot_and_hands_and_no_band() {
     }
 }
 
-/// The controls: the Diamond Flask's buff, Blue Dragon's, Battle Shout's
-/// attack power and an unnamed haste each raise the band and no one-shot.
+/// The controls: the Diamond Flask's buff, Battle Shout's attack power, an
+/// unnamed mana regeneration and an unnamed haste each raise the band and no
+/// one-shot.
 #[test]
 fn a_buff_without_a_one_shot_keeps_the_band() {
     let items = items();
     let controls = [
         item_buff(&items, ItemId::DiamondFlask),
-        item_buff(&items, ItemId::DarkmoonCardBlueDragon),
+        aura(AuraType::ManaRegenIncrease, "Mana Spring Totem"),
         aura(AuraType::AttackPowerIncrease, "Battle Shout"),
         aura(AuraType::AttackSpeedIncrease, "Haste"),
     ];
@@ -808,6 +818,26 @@ fn a_buff_without_a_one_shot_keeps_the_band() {
         assert_eq!(h.bands_on(h.wearer), 1, "{}", control.ability_name);
         assert!(h.hands().is_empty());
     }
+}
+
+/// Blue Dragon's buff is icon only (the AS-338 ruling): it lands and draws
+/// nothing in the world, no band and no one-shot, beside a control that does
+/// raise a band.
+#[test]
+fn blue_dragons_buff_draws_nothing_in_the_world() {
+    let items = items();
+    let mut h = Harness::new();
+    let mate = h.other(Vec3::new(-4.0, 1.0, 2.0));
+    h.put(item_buff(&items, ItemId::DarkmoonCardBlueDragon));
+    h.put_on(mate, aura(AuraType::ManaRegenIncrease, "Mana Spring Totem"));
+    h.tick();
+    assert_eq!(h.bands_on(h.wearer), 0, "no band on Blue Dragon's wearer");
+    assert_eq!(h.bands_on(mate), 1, "the control raises its band");
+    assert!(h.rigs().is_empty());
+    assert!(h.hands().is_empty());
+    h.ticks(60);
+    assert_eq!(h.bands_on(h.wearer), 0);
+    assert!(h.rigs().is_empty());
 }
 
 /// A buff that stays up plays once; one that lands afresh (expired and
@@ -1189,24 +1219,52 @@ fn a_column_disc_and_a_ring_are_drawn_from_their_edges() {
     assert!(seen.is_some());
 }
 
-/// The motes are born round the axis, inside the bench's disc, and rise at
-/// its speeds.
+/// The bench's `hash` (a PCG step), transcribed.
+fn bench_hash(n: u32) -> f32 {
+    let s = n.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
+    let s = ((s >> ((s >> 28) + 4)) ^ s).wrapping_mul(277_803_737);
+    ((s >> 22) ^ s) as f32 / 4_294_967_295.0
+}
+
+/// Mote `j`'s launch as the bench draws it, from the bench's hash: born at
+/// angle `TAU u1`, radius `0.89 R sqrt(u2)` about the axis, rising at
+/// `(1.11 + 0.97 u3) R`. The bench seeds its hash per frame; the draws here
+/// are mote `j`'s own (`3j + 11`, `+ 12`, `+ 13`), so every mote is fixed.
+fn bench_mote_launch(j: u8) -> (Vec2, f32) {
+    let j = j as u32;
+    let angle = bench_hash(3 * j + 11) * std::f32::consts::TAU;
+    let radius = 0.89 * R * bench_hash(3 * j + 12).sqrt();
+    let rise = (1.11 + 0.97 * bench_hash(3 * j + 13)) * R;
+    (Vec2::new(angle.cos(), angle.sin()) * radius, rise)
+}
+
+/// Each mote launches exactly as the bench's formula, and the draws fill the
+/// bench's spread: the births reach the rim of the 0.89 R disc and the rises
+/// span its 0.97 R range.
 #[test]
-fn the_motes_launch_inside_the_benchs_spread() {
+fn the_motes_launch_as_the_bench_spreads_them() {
+    let mut radii = Vec::new();
     let mut rises = Vec::new();
     for j in 0..38 {
         let (offset, rise) = trinket_mote_launch(j);
-        assert!(offset.length() <= 0.89 * R + 1e-5, "{j}");
+        let (want_offset, want_rise) = bench_mote_launch(j);
         assert!(
-            (1.11 * R - 1e-5..=2.08 * R + 1e-5).contains(&rise),
-            "{j}: {rise}"
+            offset.distance(want_offset) < 1e-5,
+            "{j}: {offset} want {want_offset}"
         );
+        assert!(
+            (rise - want_rise).abs() < 1e-5,
+            "{j}: {rise} want {want_rise}"
+        );
+        radii.push(offset.length());
         rises.push(rise);
     }
-    // Scattered, not one value.
-    let spread = rises.iter().cloned().fold(f32::MIN, f32::max)
-        - rises.iter().cloned().fold(f32::MAX, f32::min);
-    assert!(spread > 0.4 * R, "{spread}");
+    let max = |v: &[f32]| v.iter().cloned().fold(f32::MIN, f32::max);
+    let min = |v: &[f32]| v.iter().cloned().fold(f32::MAX, f32::min);
+    assert!(max(&radii) > 0.9 * 0.89 * R, "rim {}", max(&radii));
+    assert!(max(&radii) <= 0.89 * R + 1e-5);
+    assert!(max(&rises) - min(&rises) > 0.8 * 0.97 * R, "range");
+    assert!(min(&rises) >= 1.11 * R - 1e-5 && max(&rises) <= 2.08 * R + 1e-5);
 }
 
 // ── The drawn body ──────────────────────────────────────────────────────────
@@ -1598,6 +1656,11 @@ fn played_landing(class: &str, item: &str, foe: &str, foe_health: f32, kind: Tri
     }
     let landed = landed.unwrap_or_else(|| panic!("{item} never landed"));
     let w = wearer.unwrap();
+    assert_eq!(
+        started.len(),
+        1,
+        "the only one-shot the match plays: {started:?}"
+    );
     assert_eq!(
         started.first().map(|s| (s.1, s.2)),
         Some((landed, (w, kind))),
