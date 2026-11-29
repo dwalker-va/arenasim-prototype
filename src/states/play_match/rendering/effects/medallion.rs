@@ -66,7 +66,8 @@ pub const MEDALLION_HANDS: HealCastKind = HealCastKind::Holy;
 /// What the client draws when an on-use effect lands, if the effect owns a
 /// visual of its own. The one routing for this module's spawn and the
 /// lands-silently audit's on-use family. A buff draws through its aura's own
-/// route instead (the aura band).
+/// route instead: its trinket one-shot (`trinket_oneshots.rs`), or the aura
+/// band.
 pub fn on_use_visual(effect: OnUseEffect) -> Option<&'static str> {
     match effect {
         OnUseEffect::CcBreak => {

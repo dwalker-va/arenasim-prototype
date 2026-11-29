@@ -37,7 +37,7 @@ use arenasim::states::{GameState, StatesPlugin};
 
 /// Every `BodyPlacement` system, by name. Adding one, or taking one out, is an
 /// edit here: membership is a judgement the schedule cannot make for itself.
-const PLACEMENTS: [&str; 28] = [
+const PLACEMENTS: [&str; 29] = [
     "place_shield_cards",
     "place_vengeance_hands",
     "place_shadow_hands",
@@ -62,6 +62,7 @@ const PLACEMENTS: [&str; 28] = [
     "place_holy_star_falls",
     "place_holy_starbursts",
     "place_medallion_ribbons",
+    "place_trinket_oneshots",
     "place_anchored_crescents",
     "hold_body_particles",
     "place_paladin_oneshots",
@@ -357,7 +358,12 @@ fn no_hold_runs_in_update() {
 /// effect's probe harness restates in its own chain, so only this sees it
 /// dropped. `Update` systems all run before `PostUpdate`'s, so an ordering
 /// between the two schedules is the schedule's and is not listed.
-const ORDERINGS: [(&str, &str, &str); 40] = [
+const ORDERINGS: [(&str, &str, &str); 41] = [
+    (
+        "spawn_trinket_oneshots",
+        "update_trinket_oneshots",
+        "a trinket one-shot ages the frame it lands, so its age is frames x dt",
+    ),
     (
         "handle_camera_input",
         "update_camera_position",
