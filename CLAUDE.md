@@ -1792,15 +1792,21 @@ the record instead of re-running them:
 ```bash
 scripts/gate.py run                     # fmt, release build, clippy, every cargo test target, doc tests
 scripts/gate.py run --byte-identity     # ... plus headless byte-identity against the base
+scripts/gate.py run --merged-with origin/main   # gate the merge, without checking it out
 scripts/gate.py verify [--require byte-identity] [--tree <hash> | --merged-with origin/main]
-scripts/gate.py show                    # the record, step by step
+scripts/gate.py show [--step test:registration_audit]   # the record, or one step (exit 1 unless it passed)
 ```
 
 - **Keyed by `HEAD^{tree}`**, so a merge or empty commit whose tree was already
   gated reuses the record. It is never written from a dirty tree (untracked
   files count), and a step whose tree changed under it is discarded. Records
   live in the main checkout's gitignored `.gate-records/`, shared by every
-  worktree; each step's full output is a log file the record names.
+  worktree; each step's full output is a log file the record names. Every
+  integration target is its own step (`test:<target>`).
+- **A tree nobody has checked out** (`run --tree <hash>`, `run --merged-with
+  <ref>`) is gated in one cached worktree under the store, on an unreferenced
+  commit, with its own `CARGO_TARGET_DIR`: never in your tree. It is kept for
+  incremental builds and cleaned of everything but `target/` before each run.
 - **Re-run it until it says GREEN or RED.** Each call stops inside a 540 s
   budget (`--budget`) and exits 3 (INCOMPLETE); the next call skips every step
   already green under the same toolchain and `Cargo.lock`. `--force` re-runs.

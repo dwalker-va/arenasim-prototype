@@ -75,6 +75,7 @@ class World:
         self.rewrite_lock = False
         self.calls = []  # every streamed command: (cmd, cwd)
         self.captured = []  # every non-git captured command
+        self.stream_envs = []  # CARGO_TARGET_DIR each streamed command ran under
 
     def streamed(self, pred=lambda c: True):
         return [c for c, cwd in self.calls if pred(c)]
@@ -127,6 +128,7 @@ class FakeRunner(gate.Runner):
 
     def stream(self, cmd, cwd, log_path, timeout=None, env=None):
         self.w.calls.append((cmd, cwd))
+        self.w.stream_envs.append((env or {}).get("CARGO_TARGET_DIR"))
         if cmd[0] == "cargo":
             out = self._cargo(cmd, cwd, env or {})
         elif os.path.basename(cmd[0]) == "arenasim":
@@ -659,6 +661,92 @@ class ByteIdentity(GateCase):
         r = self.bi()
         self.assertEqual(r.code, 0, r)
         self.assertEqual(self.world.streamed(), [])
+
+
+class MaterialisedTree(GateCase):
+    """`run --tree` / `--merged-with`: gate a tree nobody has checked out."""
+
+    def setUp(self):
+        super().setUp()
+        sh_git(self.repo, "checkout", "-q", "-b", "card/m")
+        self.write("src/lib.rs", "// the card\n")
+        self.card = self.commit("card")
+        sh_git(self.repo, "checkout", "-q", "main")
+        self.write("other.txt", "main moved\n")
+        self.main = self.commit("main moves")
+        sh_git(self.repo, "update-ref", "refs/remotes/origin/main", self.main)
+        sh_git(self.repo, "checkout", "-q", "card/m")
+        self.merge_tree = sh_git(self.repo, "merge-tree", "--write-tree", "main", "HEAD")
+        self.gate_tree = os.path.join(self.store(), "gate-tree")
+
+    def test_the_merge_is_gated_in_a_store_worktree_never_the_callers(self):
+        r = self.run_green("--merged-with", "main")
+        self.assertHas(r, "gate: tree %s" % self.merge_tree[:12])
+        self.assertHas(r, "materialised from HEAD %s merged with main" % self.card[:8])
+        with open(os.path.join(self.store(), self.merge_tree + ".json")) as f:
+            rec = json.load(f)
+        self.assertEqual(rec["tree"], self.merge_tree)
+        cargo = [(c, cwd) for c, cwd in self.world.calls if c[0] == "cargo"]
+        self.assertTrue(cargo)
+        self.assertEqual({cwd for _, cwd in cargo}, {self.gate_tree})
+        self.assertEqual(set(self.world.stream_envs), {os.path.join(self.gate_tree, "target")})
+        self.assertFalse(os.path.exists(os.path.join(self.repo, "target")))
+        self.assertEqual(sh_git(self.repo, "rev-parse", "HEAD"), self.card)
+        self.assertEqual(sh_git(self.repo, "status", "--porcelain"), "")
+        r = self.gate("verify", "--merged-with", "main")
+        self.assertEqual(r.code, 0, r)
+        self.world.calls.clear()
+        self.run_green("--merged-with", "main")
+        self.assertEqual(self.world.cargo_steps(), [])
+
+    def test_a_tree_hash_is_gated_and_verifies_by_hash(self):
+        tree = sh_git(self.repo, "rev-parse", "main^{tree}")
+        r = self.run_green("--tree", tree)
+        self.assertHas(r, "gate: tree %s" % tree[:12])
+        r = self.gate("verify", "--tree", tree)
+        self.assertEqual(r.code, 0, r)
+        r = self.gate("verify")  # HEAD's own tree was never gated
+        self.assertEqual(r.code, 1, r)
+
+    def test_the_cached_worktree_is_cleaned_but_keeps_its_target(self):
+        self.run_green("--merged-with", "main")
+        self.write("stray.rs", "leftover\n", repo=self.gate_tree)
+        self.write("target/release/kept", "build output\n", repo=self.gate_tree)
+        r = self.run_green("--tree", "main")
+        self.assertHas(r, "materialised from --tree main")
+        self.assertFalse(os.path.exists(os.path.join(self.gate_tree, "stray.rs")))
+        self.assertTrue(os.path.exists(os.path.join(self.gate_tree, "target/release/kept")))
+
+    def test_a_conflicting_merge_is_refused(self):
+        sh_git(self.repo, "checkout", "-q", "main")
+        self.write("src/lib.rs", "// main's own\n")
+        self.commit("conflict")
+        sh_git(self.repo, "checkout", "-q", "card/m")
+        r = self.gate("run", "--budget", "0", "--merged-with", "main")
+        self.assertEqual(r.code, 2, r)
+        self.assertHas(r, "does not merge cleanly")
+
+    def test_byte_identity_of_the_merge_defaults_to_origin_main(self):
+        r = self.gate("run", "--budget", "0", "--merged-with", "origin/main",
+                      "--byte-identity", "--seeds", "1")
+        self.assertEqual(r.code, 0, r)
+        self.assertHas(r, "vs %s (origin/main)" % self.main[:8])
+
+
+class ShowStep(GateCase):
+    def test_a_named_step_is_printed_and_its_status_is_the_exit(self):
+        self.world.fail_tests = {"beta": ["beta_case"]}
+        self.gate("run", "--budget", "0")
+        r = self.gate("show", "--step", "test:alpha")
+        self.assertEqual(r.code, 0, r)
+        self.assertHas(r, "PASS  test:alpha")
+        self.assertEqual(len(r.out.splitlines()), 1)
+        r = self.gate("show", "--step", "test:alpha", "--step", "test:beta")
+        self.assertEqual(r.code, 1, r)
+        self.assertHas(r, "FAIL  test:beta")
+        r = self.gate("show", "--step", "test:registration_audit")
+        self.assertEqual(r.code, 1, r)
+        self.assertHas(r, "not in the record")
 
 
 if __name__ == "__main__":

@@ -7,8 +7,9 @@ under the tree's hash, and lets anyone after that check the record instead:
 
     scripts/gate.py run                   # the gates, resumable
     scripts/gate.py run --byte-identity   # ... plus a headless byte-identity check
+    scripts/gate.py run --merged-with origin/main  # gate the merge without checking it out
     scripts/gate.py verify [--require byte-identity]
-    scripts/gate.py show [TREE]
+    scripts/gate.py show [TREE] [--step test:registration_audit]
 
 **The record is keyed by the TREE** (`git rev-parse HEAD^{tree}`), never the
 commit: a merge, a rebase or an empty commit whose tree equals one already
@@ -30,6 +31,13 @@ exactly as `.github/workflows/lint.yaml` runs them); `cargo test --no-run`
 (every test target compiled once); then the whole default `cargo test`, split
 by target: the lib and bin unit tests, the doc tests, and every integration
 target, in chunks sized from the durations earlier records measured.
+
+**A tree nobody has checked out** (`run --tree <hash>`, or `run
+--merged-with <ref>` for the merge of HEAD with a ref) is materialised on an
+unreferenced commit in ONE cached detached worktree under the store, with its
+own `CARGO_TARGET_DIR`, never in the caller's tree. It is kept between runs so
+cargo builds there incrementally, and is cleaned of everything but `target/`
+before each one.
 
 **Resumable.** A step already green for this tree, under this toolchain and
 lock, is skipped unless `--force`. A run stops before a step it expects to
@@ -237,9 +245,10 @@ class GateError(Exception):
 
 
 class Repo:
-    def __init__(self, path, runner):
+    def __init__(self, path, runner, env=None):
         self.path = os.path.abspath(path)
         self.runner = runner
+        self.env = env  # what cargo runs under here (None: the caller's)
 
     def git(self, *args, check=True):
         rc, out, err = self.runner.capture(["git", "-C", self.path] + list(args), cwd=self.path)
@@ -415,8 +424,8 @@ def durations_history(store):
 # ---------------------------------------------------------------------------
 
 
-def toolchain(runner, cwd):
-    rc, out, err = runner.capture(["rustc", "-V"], cwd=cwd)
+def toolchain(runner, cwd, env=None):
+    rc, out, err = runner.capture(["rustc", "-V"], cwd=cwd, env=env)
     if rc != 0:
         raise GateError("rustc -V failed: %s" % (err or out).strip())
     return out.strip()
@@ -437,9 +446,11 @@ def step_current(st, tc, lock):
     )
 
 
-def cargo_metadata(runner, repo_path):
+def cargo_metadata(runner, repo_path, env=None):
     rc, out, err = runner.capture(
-        ["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"], cwd=repo_path
+        ["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"],
+        cwd=repo_path,
+        env=env,
     )
     if rc != 0:
         raise GateError("cargo metadata failed: %s" % (err or out).strip()[-400:])
@@ -591,8 +602,94 @@ class RunContext:
 
 
 def cmd_run(args, runner):
+    caller = Repo(args.repo, runner)
+    if not (args.tree or args.merged_with):
+        return run_in(args, runner, caller, None)
+    if args.tree and args.merged_with:
+        raise GateError("pass --tree or --merged-with, not both")
+    # Gate a tree nobody has checked out: materialise it in a store-owned
+    # worktree, never the caller's, on an unreferenced commit made for it.
+    store = Store(store_dir(caller.path))
+    head = caller.commit_of("HEAD")
+    if args.merged_with:
+        ref = caller.commit_of(args.merged_with)
+        rc, out, err = runner.capture(
+            ["git", "-C", caller.path, "merge-tree", "--write-tree", ref, head], cwd=caller.path)
+        if rc != 0:
+            raise GateError("HEAD does not merge cleanly with %s" % args.merged_with)
+        tree, parents = out.split()[0], [ref, head]
+        origin = "HEAD %s merged with %s" % (head[:8], args.merged_with)
+    else:
+        tree, parents = caller.tree_of(args.tree), [head]
+        origin = "--tree %s" % args.tree
+    cmd = ["git", "-C", caller.path, "-c", "user.name=gate.py", "-c", "user.email=gate.py@localhost",
+           "commit-tree", tree, "-m", "gate.py: tree %s (%s)" % (tree, origin)]
+    for p in parents:
+        cmd += ["-p", p]
+    rc, out, err = runner.capture(cmd, cwd=caller.path)
+    if rc != 0:
+        raise GateError("git commit-tree failed: %s" % err.strip())
+    commit = out.strip()
+    budget = args.budget if args.budget and args.budget > 0 else None
+    lock = hold_lock(os.path.join(store.path, "locks", "gate-tree.lock"),
+                     None if budget is None else time.monotonic() + budget)
+    if lock is None:
+        print("INCOMPLETE tree %s: another run holds the gate worktree; run again" % tree[:12])
+        return EXIT_INCOMPLETE
+    try:
+        path = checkout_cached(caller, store, "gate-tree", commit)
+        env = dict(os.environ)
+        env["CARGO_TARGET_DIR"] = os.path.join(path, "target")
+        return run_in(args, runner, Repo(path, runner, env), "%s, in %s" % (origin, path))
+    finally:
+        release_lock(lock)
+
+
+def hold_lock(path, deadline):
+    """An exclusive lock on `path`, waited for until `deadline` (None: forever).
+
+    Returns the open file holding it, or None when the deadline passed.
+    """
+    lf = open(path, "a")
+    while True:
+        try:
+            fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return lf
+        except OSError:
+            if deadline is not None and time.monotonic() >= deadline:
+                lf.close()
+                return None
+            time.sleep(1.0)
+
+
+def release_lock(lf):
+    fcntl.flock(lf, fcntl.LOCK_UN)
+    lf.close()
+
+
+def checkout_cached(repo, store, name, commit):
+    """A store-owned detached worktree at `commit`, holding nothing else.
+
+    Created on first use and kept, so cargo builds there incrementally; on
+    reuse it is checked out at `commit` and cleaned of everything untracked
+    or ignored except its `target/`.
+    """
+    path = os.path.join(store.path, name)
+    if os.path.exists(os.path.join(path, ".git")):
+        repo.runner.capture(["git", "-C", path, "checkout", "-q", "--detach", "--force", commit], cwd=path)
+    else:
+        shutil.rmtree(path, ignore_errors=True)
+        repo.git("worktree", "prune")
+        repo.git("worktree", "add", "-q", "--detach", path, commit)
+    repo.runner.capture(["git", "-C", path, "clean", "-q", "-ffdx", "-e", "/target"], cwd=path)
+    rc, out, _ = repo.runner.capture(["git", "-C", path, "rev-parse", "HEAD"], cwd=path)
+    if out.strip() != commit:
+        raise GateError("could not check the %s worktree out at %s" % (name, commit[:12]))
+    return path
+
+
+def run_in(args, runner, repo, materialised):
     out = Printer()
-    repo = Repo(args.repo, runner)
     dirty = repo.dirty_lines()
     if dirty:
         raise GateError(
@@ -603,10 +700,10 @@ def cmd_run(args, runner):
     ctx = RunContext(repo, store, runner, args, out)
     ctx.tree = repo.tree_of()
     head = repo.commit_of("HEAD")
-    tc = toolchain(runner, repo.path)
+    tc = toolchain(runner, repo.path, repo.env)
     lock = lock_hash(repo.path)
     ctx.tc, ctx.lock = tc, lock
-    target_dir, src_targets = cargo_metadata(runner, repo.path)
+    target_dir, src_targets = cargo_metadata(runner, repo.path, repo.env)
     names = sorted(src_targets)
     src_to_name = {v: k for k, v in src_targets.items()}
     logs = store.log_dir(ctx.tree)
@@ -621,6 +718,8 @@ def cmd_run(args, runner):
         "gate: tree %s (%s @ %s), %s, %d test targets"
         % (ctx.tree[:12], repo.branch(), head[:8], tc, len(names))
     )
+    if materialised:
+        out("      materialised from %s" % materialised)
 
     steps = rec["steps"]
     failed = []
@@ -644,7 +743,7 @@ def cmd_run(args, runner):
             incomplete = True
             break
         log_path = os.path.join(logs, "%s.log" % name.replace(":", "_").replace("+", "_"))
-        res = runner.stream(cmd, repo.path, log_path, timeout=ctx.remaining())
+        res = runner.stream(cmd, repo.path, log_path, timeout=ctx.remaining(), env=repo.env)
         ctx.ran_any = True
         ctx.check_tree()
         if res.timed_out:
@@ -700,7 +799,7 @@ def cmd_run(args, runner):
             for n in chunk:
                 cmd += ["--test", n]
             log_path = os.path.join(logs, "tests_%s.log" % chunk[0])
-            res = runner.stream(cmd, repo.path, log_path, timeout=ctx.remaining())
+            res = runner.stream(cmd, repo.path, log_path, timeout=ctx.remaining(), env=repo.env)
             ctx.ran_any = True
             ctx.check_tree()
             results = parse_chunk(res.lines, res.rc, res.timed_out, src_to_name)
@@ -856,15 +955,7 @@ def ensure_base_binary(ctx, base, timeout):
     if os.path.exists(binary) and os.path.isfile(os.path.join(bin_dir, "assets", "config", "abilities.ron")):
         os.utime(bin_dir)
         return binary, False
-    tree = os.path.join(store.path, "base-tree")
-    if os.path.isdir(tree):
-        repo.runner.capture(["git", "-C", tree, "checkout", "-q", "--detach", "--force", base], cwd=tree)
-    else:
-        repo.git("worktree", "prune")
-        repo.git("worktree", "add", "-q", "--detach", tree, base)
-    rc, out, _ = runner.capture(["git", "-C", tree, "rev-parse", "HEAD"], cwd=tree)
-    if out.strip() != base:
-        raise GateError("could not check the base worktree out at %s" % base[:12])
+    tree = checkout_cached(repo, store, "base-tree", base)
     env = dict(os.environ)
     env["CARGO_TARGET_DIR"] = os.path.join(tree, "target")
     log_path = os.path.join(store.log_dir(ctx.tree), "base-build-%s.log" % base[:12])
@@ -1016,7 +1107,7 @@ def run_byte_identity(ctx, target_dir, head):
     # The tree's binary: `build` is a no-op when it is current, and makes it
     # current when target/ was last built from some other tree.
     res = runner.stream(["cargo", "build", "--release", "--locked"], ctx.repo.path, log_path,
-                        timeout=ctx.remaining())
+                        timeout=ctx.remaining(), env=ctx.repo.env)
     ctx.ran_any = True
     ctx.check_tree()
     if res.timed_out:
@@ -1056,30 +1147,23 @@ def run_byte_identity(ctx, target_dir, head):
             errs = [e for e in pool.map(one, picks) if e]
         return errs[0] if errs else None
 
-    lock_path = os.path.join(store.path, "locks", "base-tree.lock")
-    with open(lock_path, "a") as lf:
-        # One base worktree serves every caller: hold it while it is checked
-        # out at OUR base, built, and run (an older base binary may read its
-        # assets from the worktree it was compiled in).
-        deadline = None if ctx.remaining() is None else time.monotonic() + ctx.remaining()
-        while True:
-            try:
-                fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except OSError:
-                if deadline is not None and time.monotonic() >= deadline:
-                    out(step_line("CUT", "byte-identity", None, "waited for the base cache lock; run again"))
-                    return "incomplete"
-                time.sleep(1.0)
-        try:
-            base_bin, built = ensure_base_binary(ctx, base, ctx.remaining())
-            if base_bin is None:
-                out(step_line("CUT", "byte-identity", time.monotonic() - started,
-                              "building base %s; run again to resume" % base[:8]))
-                return "incomplete"
-            err = arm(base_bin, "base")
-        finally:
-            fcntl.flock(lf, fcntl.LOCK_UN)
+    # One base worktree serves every caller: hold it while it is checked out
+    # at OUR base, built, and run (an older base binary may read its assets
+    # from the worktree it was compiled in).
+    deadline = None if ctx.remaining() is None else time.monotonic() + ctx.remaining()
+    lf = hold_lock(os.path.join(store.path, "locks", "base-tree.lock"), deadline)
+    if lf is None:
+        out(step_line("CUT", "byte-identity", None, "waited for the base cache lock; run again"))
+        return "incomplete"
+    try:
+        base_bin, built = ensure_base_binary(ctx, base, ctx.remaining())
+        if base_bin is None:
+            out(step_line("CUT", "byte-identity", time.monotonic() - started,
+                          "building base %s; run again to resume" % base[:8]))
+            return "incomplete"
+        err = arm(base_bin, "base")
+    finally:
+        release_lock(lf)
     if err is None:
         err = arm(tree_bin, "tree")
     if err == "cut":
@@ -1275,6 +1359,20 @@ def cmd_show(args, runner):
     if args.json:
         print(json.dumps(rec, indent=1, sort_keys=True))
         return EXIT_GREEN
+    if args.step:
+        # Named steps only (`test:registration_audit`); 0 only if all passed.
+        code = EXIT_GREEN
+        for name in args.step:
+            st = rec.get("steps", {}).get(name)
+            if st is None:
+                print(step_line("-", name, detail="not in the record for tree %s" % tree[:12]))
+                code = EXIT_RED
+                continue
+            print(step_line(st["status"].upper(), name, st["duration"],
+                            "%s  [%s]  log: %s" % (st["summary"], st["toolchain"], st["log"])))
+            if st["status"] != "pass":
+                code = EXIT_RED
+        return code
     print("tree %s  commits %s  updated %s" % (tree, ", ".join(c[:8] for c in rec["commits"]),
                                                rec.get("updated")))
     steps = rec.get("steps", {})
@@ -1315,6 +1413,9 @@ def build_parser():
 
     r = sub.add_parser("run", help="run the gates and record them")
     r.add_argument("--force", action="store_true", help="re-run steps already green")
+    r.add_argument("--tree", help="gate this tree (hash or rev) in a store-owned worktree")
+    r.add_argument("--merged-with", metavar="REF",
+                   help="gate the tree HEAD would have merged with REF, in a store-owned worktree")
     r.add_argument("--budget", type=float, default=DEFAULT_BUDGET,
                    help="seconds this call may spend (0: no limit). Default %(default)s")
     r.add_argument("--byte-identity", action="store_true", help="also diff headless output against a base")
@@ -1337,6 +1438,8 @@ def build_parser():
     s = sub.add_parser("show", help="print a record")
     s.add_argument("tree", nargs="?", help="tree hash, rev or prefix (default: HEAD's tree)")
     s.add_argument("--json", action="store_true")
+    s.add_argument("--step", action="append", metavar="NAME",
+                   help="print only this step (e.g. test:registration_audit); exit 1 unless it passed")
     return ap
 
 
