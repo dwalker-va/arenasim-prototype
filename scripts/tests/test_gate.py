@@ -73,6 +73,17 @@ class World:
         self.plant = {}  # "csv" -> row, "log" -> pick, "trace" -> pick
         self.no_crits = False
         self.rewrite_lock = False
+        self.kill_in = None  # target cargo is SIGKILLed inside (rc -9, NOT our cut)
+        self.orphan_ok = False  # ...after which its orphaned binary still prints `ok`
+        self.all_draws = False  # every batch match a draw (no decisive match)
+        self.drop_last_row = False  # both arms lose the last batch row
+        self.error_row = False  # both arms report the first match errored
+        self.tree_batch_rc = 0  # the tree arm's batch exits this, files still written
+        self.no_trace = False  # neither arm writes a trace
+        self.dirty_on_tree_arm = False  # the tree arm's batch leaves dirt in the repo
+        self.swap_on_base_build = None  # a tree target dir another build overwrites
+        self.silent = set()  # targets the fake cargo runs without printing them
+        self.ok_then_fail = set()  # targets whose binary prints `ok`, then exits non-zero
         self.calls = []  # every streamed command: (cmd, cwd)
         self.captured = []  # every non-git captured command
         self.stream_envs = []  # CARGO_TARGET_DIR each streamed command ran under
@@ -150,6 +161,10 @@ class FakeRunner(gate.Runner):
             if step in w.fail_steps:
                 lines = [(secs, ln) for ln in w.fail_steps[step]]
                 return gate.Outcome(101, False, lines, secs)
+            if step == "build" and w.swap_on_base_build and "base-tree" in cwd:
+                # Another checkout sharing CARGO_TARGET_DIR builds meanwhile.
+                with open(w.swap_on_base_build, "w") as f:
+                    f.write("another tree's binary\n")
             if step == "build":
                 target = env.get("CARGO_TARGET_DIR") or os.path.join(cwd, "target")
                 os.makedirs(os.path.join(target, "release"), exist_ok=True)
@@ -165,6 +180,15 @@ class FakeRunner(gate.Runner):
             t += w.durations.get(n, 1.0)
             if n in w.cut:
                 return gate.Outcome(-9, True, lines, t)
+            if n in w.silent:
+                lines.pop()
+                continue
+            if n == w.kill_in:
+                # cargo is killed while this target runs: no rerun line, no
+                # result -- unless the orphaned test binary still prints one.
+                if w.orphan_ok:
+                    lines.append((t, "test result: ok. 1 passed"))
+                return gate.Outcome(-9, False, lines, t)
             if n in w.fail_tests:
                 for name in w.fail_tests[n]:
                     lines.append((t, "test %s ... FAILED" % name))
@@ -173,6 +197,10 @@ class FakeRunner(gate.Runner):
                 rc = 101
             else:
                 lines.append((t, "test result: ok. 1 passed"))
+                if n in w.ok_then_fail:
+                    # e.g. a crash in a destructor after the harness reported
+                    lines.append((t, "error: test failed, to rerun pass `--test %s`" % n))
+                    rc = 101
         return gate.Outcome(rc, False, lines, t)
 
     def _binary(self, cmd):
@@ -180,6 +208,8 @@ class FakeRunner(gate.Runner):
         if not os.path.exists(cmd[0]):
             return gate.Outcome(127, False, [(0.0, "no such binary %s" % cmd[0])], 0.0)
         side = "base" if "base-bin" in cmd[0] else "tree"
+        with open(cmd[0]) as f:
+            foreign = "another" in f.read()
         if "--batch" in cmd:
             src = cmd[cmd.index("--batch") + 1]
             dst = cmd[cmd.index("--out") + 1]
@@ -188,14 +218,24 @@ class FakeRunner(gate.Runner):
                 for i, line in enumerate(f):
                     c = json.loads(line)
                     s = c["random_seed"]
-                    winner = ["team1", "team2", "draw"][s % 3]
+                    winner = "draw" if w.all_draws else ["team1", "team2", "draw"][s % 3]
+                    if w.error_row and i == 0:
+                        winner = "error"
                     dur = 30 + (s % 17) + (5 if side == "tree" and w.plant.get("csv") == i else 0)
+                    if foreign:
+                        dur += 1
                     rows.append("%s,%s,%s,%d,%s,%s,%.2f" % (
                         c["label"], "+".join(c["team1"]), "+".join(c["team2"]), s, winner,
                         "elimination" if winner != "draw" else "timeout", dur))
+            if w.drop_last_row:
+                rows = rows[:-1]
             with open(dst, "w") as f:
                 f.write("\n".join(rows) + "\n")
-            return gate.Outcome(0, False, [(0.0, "Batch complete")], 0.1)
+            if side == "tree" and w.dirty_on_tree_arm:
+                with open(os.path.join(w.repo, "stray.txt"), "w") as f:
+                    f.write("written during the replay\n")
+            rc = w.tree_batch_rc if side == "tree" else 0
+            return gate.Outcome(rc, False, [(0.0, "Batch complete")], 0.1)
         out = cmd[cmd.index("--output") + 1]
         pick = int(os.path.basename(out)[:3])
         with open(cmd[cmd.index("--headless") + 1]) as f:
@@ -213,8 +253,9 @@ class FakeRunner(gate.Runner):
             trace[0] = trace[0].replace('"seed"', '"SEED"')
         with open(out, "w") as f:
             f.write("\n".join(log) + "\n")
-        with open(out[: -len(".txt")] + "_trace.jsonl", "w") as f:
-            f.write("\n".join(trace) + "\n")
+        if not w.no_trace:
+            with open(out[: -len(".txt")] + "_trace.jsonl", "w") as f:
+                f.write("\n".join(trace) + "\n")
         return gate.Outcome(0, False, [], 0.1)
 
 
@@ -233,6 +274,7 @@ class GateCase(ScriptTestCase):
         self.write("assets/config/abilities.ron", "()\n")
         self.commit("init")
         self.world = World()
+        self.world.repo = self.repo
 
     def tearDown(self):
         if self.saved_env is not None:
@@ -506,6 +548,7 @@ class Verify(GateCase):
 
     def test_require_byte_identity_without_one_is_red(self):
         self.run_green()
+        sh_git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
         r = self.gate("verify", "--require", "byte-identity")
         self.assertEqual(r.code, 1, r)
         self.assertHas(r, "no byte-identity result")
@@ -594,13 +637,14 @@ class ByteIdentity(GateCase):
         self.assertHas(r, "000.txt line 3")
 
     def test_a_planted_trace_difference_fails(self):
-        self.world.plant = {"trace": 20}
+        last = gate.pick_logs(gate.default_preset(1), 0, 6)[-1]
+        self.world.plant = {"trace": last}
         r = self.bi()
         self.assertEqual(r.code, 1, r)
-        self.assertHas(r, "020_trace.jsonl line 2")
+        self.assertHas(r, "%03d_trace.jsonl line 2" % last)
         r = self.gate("verify", "--require", "byte-identity")
         self.assertEqual(r.code, 1, r)
-        self.assertHas(r, "byte-identity not green")
+        self.assertHas(r, "(origin/main) not green")
 
     def test_a_difference_deep_in_a_long_line_is_shown_where_it_is(self):
         self.world.plant = {"trace_late": 0}
@@ -747,6 +791,229 @@ class ShowStep(GateCase):
         r = self.gate("show", "--step", "test:registration_audit")
         self.assertEqual(r.code, 1, r)
         self.assertHas(r, "not in the record")
+
+
+class NoEvidenceIsNoPass(GateCase):
+    """A target passes only on positive evidence (Tester r1, finding 1)."""
+
+    def test_cargo_killed_inside_the_last_target_fails_it(self):
+        self.world.kill_in = "gamma"
+        r = self.gate("run", "--budget", "0")
+        self.assertEqual(r.code, 1, r)
+        self.assertHas(r, "RED")
+        steps = self.record()["steps"]
+        self.assertEqual(steps["test:alpha"]["status"], "pass")
+        self.assertEqual(steps["test:beta"]["status"], "pass")
+        self.assertEqual(steps["test:gamma"]["status"], "fail")
+        self.assertIn("no result: cargo exited -9", steps["test:gamma"]["summary"])
+        self.assertEqual(self.gate("verify").code, 1)
+        self.assertEqual(self.gate("show", "--step", "test:gamma").code, 1)
+
+    def test_cargo_killed_mid_chunk_fails_the_open_target_and_the_unstarted(self):
+        self.world.kill_in = "beta"
+        r = self.gate("run", "--budget", "0")
+        self.assertEqual(r.code, 1, r)
+        steps = self.record()["steps"]
+        self.assertEqual(steps["test:alpha"]["status"], "pass")
+        self.assertEqual(steps["test:beta"]["status"], "fail")
+        self.assertEqual(steps["test:gamma"]["status"], "fail")
+        self.assertIn("not run: cargo exited -9", steps["test:gamma"]["summary"])
+        # The next call re-runs both; it does not skip the killed one.
+        self.world.kill_in = None
+        self.world.calls.clear()
+        self.run_green()
+        self.assertEqual(self.world.cargo_steps(), ["tests:beta,gamma"])
+
+    def test_an_ok_target_whose_binary_then_fails_is_a_fail(self):
+        self.world.ok_then_fail = {"beta"}
+        r = self.gate("run", "--budget", "0")
+        self.assertEqual(r.code, 1, r)
+        self.assertEqual(self.record()["steps"]["test:beta"]["status"], "fail")
+        self.assertEqual(self.record()["steps"]["test:gamma"]["status"], "pass")
+
+    def test_a_killed_target_that_printed_its_own_ok_passes(self):
+        self.world.kill_in = "gamma"
+        self.world.orphan_ok = True
+        self.gate("run", "--budget", "0")
+        self.assertEqual(self.record()["steps"]["test:gamma"]["status"], "pass")
+
+    def test_a_target_cargo_never_named_does_not_pass_on_exit_0(self):
+        self.world.silent = {"gamma"}  # cargo exits 0 but never shows it running
+        r = self.gate("run", "--budget", "0")
+        self.assertEqual(r.code, 1, r)
+        self.assertEqual(self.record()["steps"]["test:gamma"]["status"], "fail")
+        self.assertEqual(self.record()["steps"]["test:beta"]["status"], "pass")
+
+
+class ColourAndReadOnly(GateCase):
+    def test_a_failure_tail_has_no_colour_codes(self):
+        self.world.fail_steps = {"fmt": ["Diff in src/lib.rs at line 1:", "\x1b[31m-old\x1b[0m",
+                                         "\x1b[32m+new\x1b[0m"]}
+        r = self.gate("run", "--budget", "0")
+        self.assertEqual(r.code, 1, r)
+        self.assertHas(r, "| -old")
+        self.assertLacks(r, "\x1b")
+
+    def test_verify_and_show_never_create_the_store(self):
+        self.assertEqual(self.gate("verify").code, 1)
+        self.assertEqual(self.gate("show").code, 1)
+        self.assertFalse(os.path.exists(self.store()))
+
+    def test_a_commit_sha_resolves_to_its_tree(self):
+        self.run_green()
+        head = sh_git(self.repo, "rev-parse", "HEAD")
+        r = self.gate("verify", "--tree", head)
+        self.assertEqual(r.code, 0, r)
+        self.assertHas(r, "tree %s" % sh_git(self.repo, "rev-parse", "HEAD^{tree}")[:12])
+
+
+class VacuityAndArms(GateCase):
+    """Every check that keeps a byte-identity record from lying (finding 3)."""
+
+    def setUp(self):
+        super().setUp()
+        self.base = sh_git(self.repo, "rev-parse", "HEAD")
+        sh_git(self.repo, "update-ref", "refs/remotes/origin/main", self.base)
+        self.write("src/lib.rs", "// the card\n")
+        self.commit("card")
+
+    def bi(self, *extra):
+        return self.gate("run", "--budget", "0", "--byte-identity", "--seeds", "1", *extra)
+
+    def test_no_decisive_match_is_vacuous(self):
+        self.world.all_draws = True
+        r = self.bi()
+        self.assertEqual(r.code, 1, r)
+        self.assertHas(r, "vacuous: no decisive match")
+
+    def test_rows_missing_from_both_arms_is_vacuous(self):
+        self.world.drop_last_row = True
+        r = self.bi()
+        self.assertEqual(r.code, 1, r)
+        self.assertHas(r, "vacuous: 23 of 24 matches reported")
+
+    def test_an_errored_match_in_both_arms_is_vacuous(self):
+        self.world.error_row = True
+        r = self.bi()
+        self.assertEqual(r.code, 1, r)
+        self.assertHas(r, "vacuous: 1 matches errored")
+
+    def test_an_arm_that_exits_non_zero_fails_even_with_identical_files(self):
+        self.world.tree_batch_rc = 3
+        r = self.bi()
+        self.assertEqual(r.code, 1, r)
+        self.assertHas(r, "tree batch exited 3")
+
+    def test_a_file_missing_on_both_sides_fails(self):
+        self.world.no_trace = True
+        r = self.bi()
+        self.assertEqual(r.code, 1, r)
+        self.assertHas(r, "_trace.jsonl line 0")
+        self.assertHas(r, "'missing'")
+
+    def test_a_tree_changed_during_the_replay_is_not_recorded(self):
+        self.world.dirty_on_tree_arm = True
+        r = self.bi()
+        self.assertEqual(r.code, 2, r)
+        self.assertHas(r, "the tree changed during the run")
+        self.assertEqual(self.record()["byte_identity"], {})
+
+    def test_the_tree_arm_runs_a_copy_made_right_after_its_build(self):
+        target_bin = os.path.join(self.repo, "target", "release", "arenasim")
+        self.world.swap_on_base_build = target_bin
+        r = self.bi()
+        self.assertEqual(r.code, 0, r)
+        tree_runs = [c[0] for c, _ in self.world.calls if os.path.basename(c[0]) == "arenasim"
+                     and "base-bin" not in c[0]]
+        self.assertTrue(tree_runs)
+        self.assertEqual({os.path.basename(os.path.dirname(p)) for p in tree_runs}, {"tree-bin"})
+        (entry,) = self.record()["byte_identity"].values()
+        self.assertEqual(len(entry["binaries"]["tree"]), 64)
+
+    def test_logs_cover_every_comp_map_and_profile_with_the_callers_first(self):
+        path = os.path.join(self.tmp, "card.jsonl")
+        with open(path, "w") as f:
+            f.write('{"team1":["Hunter"],"team2":["Druid"],"random_seed":4,"label":"card-a"}\n')
+            f.write('{"team1":["Shaman"],"team2":["Rogue"],"random_seed":5,"label":"card-b"}\n')
+        r = self.bi("--batch", path, "--logs", "8", "--count", "strikes=Mortal Strike")
+        self.assertEqual(r.code, 0, r)
+        (entry,) = self.record()["byte_identity"].values()
+        labels = entry["log_labels"]
+        self.assertEqual(labels[:2], ["card-a", "card-b"])
+        preset = [lb.split(":") for lb in labels[2:]]
+        self.assertEqual({p[3] for p in preset}, {"+".join(a) + "-v-" + "+".join(b)
+                                                  for a, b in gate.PRESET_COMPS})
+        self.assertEqual({p[2] for p in preset}, set(gate.PRESET_MAPS))
+        self.assertEqual({p[1] for p in preset}, set(gate.PRESET_PROFILES))
+
+    def test_a_label_with_a_comma_is_refused(self):
+        path = os.path.join(self.tmp, "card.jsonl")
+        with open(path, "w") as f:
+            f.write('{"team1":["Hunter"],"team2":["Druid"],"random_seed":4,"label":"a,b"}\n')
+        r = self.bi("--batch", path)
+        self.assertEqual(r.code, 2, r)
+        self.assertHas(r, "label")
+
+
+class VerifyBase(GateCase):
+    """verify requires the byte-identity base it is judged against (finding 2)."""
+
+    def setUp(self):
+        super().setUp()
+        self.first = sh_git(self.repo, "rev-parse", "HEAD")
+        self.write("other.txt", "second\n")
+        self.main = self.commit("main")
+        sh_git(self.repo, "update-ref", "refs/remotes/origin/main", self.main)
+        self.write("src/lib.rs", "// the card\n")
+        self.commit("card")
+
+    def bi(self, *extra):
+        return self.gate("run", "--budget", "0", "--byte-identity", "--seeds", "1", *extra)
+
+    def test_green_only_against_another_base_is_red(self):
+        self.assertEqual(self.bi("--base", self.first).code, 0)
+        r = self.gate("verify", "--require", "byte-identity")
+        self.assertEqual(r.code, 1, r)
+        self.assertHas(r, "no byte-identity result against %s (origin/main)" % self.main[:8])
+        r = self.gate("verify", "--require", "byte-identity", "--base", "any")
+        self.assertEqual(r.code, 0, r)
+        self.assertHas(r, "required base any base")
+
+    def test_red_against_main_is_not_masked_by_green_elsewhere(self):
+        self.assertEqual(self.bi("--base", self.first).code, 0)
+        self.world.plant = {"csv": 1}
+        self.assertEqual(self.bi().code, 1)
+        r = self.gate("verify", "--require", "byte-identity")
+        self.assertEqual(r.code, 1, r)
+        self.assertHas(r, "byte-identity against %s (origin/main) not green" % self.main[:8])
+
+    def test_a_newer_red_against_main_is_not_masked_by_an_older_green(self):
+        self.assertEqual(self.bi().code, 0)
+        self.world.plant = {"csv": 1}
+        self.assertEqual(self.bi("--count", "strikes=Mortal Strike").code, 1)
+        r = self.gate("verify", "--require", "byte-identity")
+        self.assertEqual(r.code, 1, r)
+        self.assertHas(r, "not green")
+
+    def test_green_against_main_verifies_and_names_the_base(self):
+        self.assertEqual(self.bi().code, 0)
+        r = self.gate("verify", "--require", "byte-identity")
+        self.assertEqual(r.code, 0, r)
+        self.assertHas(r, "required base %s (origin/main)" % self.main[:8])
+
+    def test_merged_with_requires_that_ref_as_the_base(self):
+        self.assertEqual(self.bi().code, 0)  # against origin/main
+        sh_git(self.repo, "branch", "-f", "elsewhere", self.first)
+        r = self.gate("verify", "--require", "byte-identity", "--merged-with", "elsewhere")
+        self.assertEqual(r.code, 1, r)
+        self.assertHas(r, "(elsewhere)")
+
+    def test_no_origin_main_is_refused(self):
+        self.assertEqual(self.bi().code, 0)
+        sh_git(self.repo, "update-ref", "-d", "refs/remotes/origin/main")
+        r = self.gate("verify", "--require", "byte-identity")
+        self.assertEqual(r.code, 2, r)
+        self.assertHas(r, "pass --base")
 
 
 if __name__ == "__main__":

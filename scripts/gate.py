@@ -30,7 +30,9 @@ step, and a failure prints only its failing test names and a capped tail.
 exactly as `.github/workflows/lint.yaml` runs them); `cargo test --no-run`
 (every test target compiled once); then the whole default `cargo test`, split
 by target: the lib and bin unit tests, the doc tests, and every integration
-target, in chunks sized from the durations earlier records measured.
+target, in chunks sized from the durations earlier records measured. A target
+passes only on positive evidence -- its own `test result: ok.`, or cargo
+exiting 0 -- so one cargo was inside when it died is a fail, never a pass.
 
 **A tree nobody has checked out** (`run --tree <hash>`, or `run
 --merged-with <ref>` for the merge of HEAD with a ref) is materialised on an
@@ -66,6 +68,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import csv
 import fcntl
 import hashlib
 import json
@@ -131,7 +134,15 @@ CRIT_RE = re.compile(r"\bCRIT(?:S|ICALLY)\b")
 RUNNING_RE = re.compile(r"^\s*Running (\S+)")
 RERUN_RE = re.compile(r"to rerun pass `--test ([^`]+)`")
 FAILED_TEST_RE = re.compile(r"^test (\S+) \.\.\. FAILED")
+RESULT_OK_RE = re.compile(r"^test result: ok\.")
+RESULT_FAILED_RE = re.compile(r"^test result: FAILED\.")
 COMPILE_ERROR_RE = re.compile(r"^error(\[E\d+\])?:")
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
+def clean(line):
+    """A line without terminal colour codes (rustfmt colours its diff)."""
+    return ANSI_RE.sub("", line)
 
 
 # ---------------------------------------------------------------------------
@@ -273,6 +284,27 @@ class Repo:
             raise GateError("git status failed: %s" % err.strip())
         return [ln for ln in out.splitlines() if ln.strip()]
 
+    def state(self):
+        """(HEAD commit, dirty lines) in ONE git call: the per-step check.
+
+        HEAD's commit fixes its tree, so an unmoved HEAD on a clean tree is an
+        unchanged tree.
+        """
+        rc, out, err = self.runner.capture(
+            ["git", "-C", self.path, "status", "--porcelain=v2", "--branch",
+             "--untracked-files=normal"],
+            cwd=self.path,
+        )
+        if rc != 0:
+            raise GateError("git status failed: %s" % err.strip())
+        oid, dirty = None, []
+        for ln in out.splitlines():
+            if ln.startswith("# branch.oid "):
+                oid = ln.split()[2]
+            elif ln.strip() and not ln.startswith("#"):
+                dirty.append(ln)
+        return oid, dirty
+
     def branch(self):
         rc, out, _ = self.runner.capture(
             ["git", "-C", self.path, "symbolic-ref", "-q", "--short", "HEAD"], cwd=self.path
@@ -327,9 +359,14 @@ def file_sha256(path):
 
 
 class Store:
-    def __init__(self, path):
+    def __init__(self, path, create=True):
+        """`create=False` (verify, show) reads only: it never makes the store."""
         self.path = path
-        os.makedirs(os.path.join(path, "locks"), exist_ok=True)
+        if create:
+            os.makedirs(os.path.join(path, "locks"), exist_ok=True)
+
+    def names(self):
+        return os.listdir(self.path) if os.path.isdir(self.path) else []
 
     def record_path(self, tree):
         return os.path.join(self.path, "%s.json" % tree)
@@ -370,7 +407,7 @@ class Store:
 
     def all_records(self):
         out = []
-        for name in os.listdir(self.path):
+        for name in self.names():
             if name.endswith(".json") and len(name) > 10:
                 try:
                     with open(os.path.join(self.path, name), encoding="utf-8") as f:
@@ -380,16 +417,20 @@ class Store:
         return out
 
     def resolve(self, spec, repo):
-        """A full tree hash from a hash, a rev, or a unique record prefix."""
-        if re.fullmatch(r"[0-9a-f]{40}", spec or ""):
-            return spec
+        """A full tree hash from a tree or commit hash, a rev, or a record prefix.
+
+        git is asked first, so a pasted COMMIT sha resolves to its tree; a
+        40-hex value git does not know is taken as a tree hash as it stands.
+        """
         rc, out, _ = repo.runner.capture(
             ["git", "-C", repo.path, "rev-parse", "--verify", "-q", "%s^{tree}" % spec],
             cwd=repo.path,
         )
         if rc == 0 and out.strip():
             return out.strip()
-        hits = [n[:-5] for n in os.listdir(self.path) if n.endswith(".json") and n.startswith(spec)]
+        if re.fullmatch(r"[0-9a-f]{40}", spec or ""):
+            return spec
+        hits = [n[:-5] for n in self.names() if n.endswith(".json") and n.startswith(spec)]
         if len(hits) == 1:
             return hits[0]
         raise GateError("no unique tree for %r (%d records match)" % (spec, len(hits)))
@@ -473,7 +514,7 @@ def cargo_metadata(runner, repo_path, env=None):
 def failing_tests(lines):
     names = []
     for _, ln in lines:
-        m = FAILED_TEST_RE.match(ln)
+        m = FAILED_TEST_RE.match(clean(ln))
         if m and m.group(1) not in names:
             names.append(m.group(1))
     return names
@@ -487,50 +528,69 @@ def capped(names, cap=NAMES_CAP):
 
 def tail(lines, n=TAIL_LINES):
     """The last `n` lines; or, when it failed to compile, its first `n` errors."""
-    errs = [ln for _, ln in lines if COMPILE_ERROR_RE.match(ln)]
+    text = [clean(ln) for _, ln in lines]
+    errs = [ln for ln in text if COMPILE_ERROR_RE.match(ln)]
     if errs:
         chosen = errs[:n]
     else:
-        chosen = [ln for _, ln in lines if ln.strip()][-n:]
+        chosen = [ln for ln in text if ln.strip()][-n:]
     return [ln[:200] for ln in chosen]
 
 
-def parse_chunk(lines, outcome_rc, timed_out, src_to_name):
+def parse_chunk(lines, rc, timed_out, src_to_name, chunk):
     """Per-target results of one `cargo test --test a --test b ...` run.
 
-    Returns {name: (status, duration, failed test names)} for every target
-    whose result is KNOWN: a target is finished when the next one starts or
-    the run ends; it failed when cargo prints its `to rerun pass` line. The
-    target a cut run was inside is unknown, and absent.
+    A target PASSES only on positive evidence: cargo started it (its `Running`
+    line) and either its own `test result: ok.` was printed or cargo exited 0.
+    It FAILS on its `to rerun pass` line or its `test result: FAILED.`; and,
+    when cargo exited non-zero without being cut by the budget (killed by
+    hand, by the OOM killer, or it crashed), on NO evidence at all -- the
+    target cargo was inside, and every one it never started. In a run the
+    budget cut, a target without evidence is unknown and absent, for the next
+    call to run.
+
+    Returns {name: (status, seconds, failed test names, reason)}.
     """
-    results = {}
+    started, ended = {}, {}
+    ok, bad, fails = set(), set(), {}
     current = None
-    started = 0.0
-    failed = set()
-    fails = {}
-
-    def close(name, t_end):
-        status = "fail" if name in failed else "pass"
-        results[name] = (status, max(0.0, t_end - started), fails.get(name, []))
-
-    for t, ln in lines:
+    for t, raw in lines:
+        ln = clean(raw)
         m = RUNNING_RE.match(ln)
         if m and m.group(1) in src_to_name:
             if current is not None:
-                close(current, t)
+                ended[current] = t
             current = src_to_name[m.group(1)]
-            started = t
+            started[current] = t
             continue
         r = RERUN_RE.search(ln)
         if r:
-            failed.add(r.group(1))
+            bad.add(r.group(1))
             continue
+        if current is None:
+            continue
+        if RESULT_OK_RE.match(ln):
+            ok.add(current)
+        elif RESULT_FAILED_RE.match(ln):
+            bad.add(current)
         f = FAILED_TEST_RE.match(ln)
-        if f and current is not None:
+        if f:
             fails.setdefault(current, []).append(f.group(1))
-    if current is not None and not timed_out:
-        end = lines[-1][0] if lines else started
-        close(current, end)
+    last = lines[-1][0] if lines else 0.0
+    results = {}
+    for n in chunk:
+        secs = max(0.0, ended.get(n, last) - started.get(n, last))
+        if n in bad:
+            results[n] = ("fail", secs, fails.get(n, []), "failed")
+        elif n in started and (n in ok or (rc == 0 and not timed_out)):
+            results[n] = ("pass", secs, [], "ok")
+        elif timed_out:
+            continue  # unknown: cut by the budget before it reported
+        elif n in started:
+            results[n] = ("fail", secs, fails.get(n, []),
+                          "no result: cargo exited %d before it reported" % rc)
+        else:
+            results[n] = ("fail", 0.0, [], "not run: cargo exited %d before starting it" % rc)
     return results
 
 
@@ -587,11 +647,12 @@ class RunContext:
 
     def check_tree(self):
         """The tree must still be the one being recorded, and clean."""
-        now, dirty = self.repo.tree_of(), self.repo.dirty_lines()
-        if now != self.tree or dirty:
+        now, dirty = self.repo.state()
+        if now != self.head or dirty:
             raise GateError(
-                "the tree changed during the run (now %s%s); nothing further recorded"
-                % (now[:12], ", dirty: %s" % capped([d.strip() for d in dirty], 3) if dirty else "")
+                "the tree changed during the run (HEAD now %s%s); nothing further recorded"
+                % ((now or "?")[:12],
+                   ", dirty: %s" % capped([d.split()[-1] for d in dirty], 3) if dirty else "")
             )
 
     def record_steps(self, entries):
@@ -700,6 +761,7 @@ def run_in(args, runner, repo, materialised):
     ctx = RunContext(repo, store, runner, args, out)
     ctx.tree = repo.tree_of()
     head = repo.commit_of("HEAD")
+    ctx.head = head
     tc = toolchain(runner, repo.path, repo.env)
     lock = lock_hash(repo.path)
     ctx.tc, ctx.lock = tc, lock
@@ -802,16 +864,13 @@ def run_in(args, runner, repo, materialised):
             res = runner.stream(cmd, repo.path, log_path, timeout=ctx.remaining(), env=repo.env)
             ctx.ran_any = True
             ctx.check_tree()
-            results = parse_chunk(res.lines, res.rc, res.timed_out, src_to_name)
-            if not res.timed_out and res.rc != 0 and not results:
-                # cargo failed before running anything: every target fails.
-                results = {n: ("fail", 0.0, []) for n in chunk}
+            results = parse_chunk(res.lines, res.rc, res.timed_out, src_to_name, chunk)
             entries = {}
-            for n, (status, secs, tests) in results.items():
+            for n, (status, secs, tests, reason) in results.items():
                 entries["test:" + n] = {
                     "command": " ".join(cmd), "status": status, "duration": round(secs, 2),
                     "summary": "ok" if status == "pass" else (
-                        "%d failed: %s" % (len(tests), capped(tests)) if tests else "failed"),
+                        "%d failed: %s" % (len(tests), capped(tests)) if tests else reason),
                     "log": log_path, "finished": now_iso(),
                     "toolchain": tc, "lock": lock_hash(repo.path), "head": head,
                 }
@@ -824,8 +883,7 @@ def run_in(args, runner, repo, materialised):
                 out(step_line("FAIL", label, res.duration, "%d failed: %s" % (len(bad), capped(bad))))
                 for n in bad[:NAMES_CAP]:
                     t = results[n][2]
-                    if t:
-                        out("      %s: %s" % (n, capped(t)))
+                    out("      %s: %s" % (n, capped(t) if t else results[n][3]))
                 if not any(results[n][2] for n in bad):
                     for ln in tail(res.lines):
                         out("      | " + ln)
@@ -835,19 +893,14 @@ def run_in(args, runner, repo, materialised):
                               "%d finished; time budget ran out, run again to resume" % len(results)))
             else:
                 out(step_line("PASS", label, res.duration, "%s .. %s" % (chunk[0], chunk[-1])))
-            # Finished targets are recorded either way. A cut chunk's
-            # unfinished ones stay to do for the next call; a chunk that ended
-            # without reporting some (cargo died) fails them.
-            done = set(results)
-            todo = [n for n in todo if n not in done]
-            unreported = [n for n in chunk if n not in done]
+            # Every target with a result is recorded. Only a chunk the budget
+            # cut leaves any without one; they stay to do for the next call.
             if res.timed_out:
                 incomplete = True
                 break
-            if unreported:
-                failed.extend("test:" + n for n in unreported)
-                todo = [n for n in todo if n not in unreported]
-                out("      %d targets did not report: %s" % (len(unreported), capped(unreported)))
+            # Not cut: this chunk is done with, whatever it reported, so a
+            # target that somehow got no result cannot loop this call.
+            todo = [n for n in todo if n not in chunk]
 
     # --- byte-identity -------------------------------------------------------
     bi_status = None
@@ -912,6 +965,9 @@ def load_batch(path):
                 # An unseeded match differs between the arms by construction.
                 raise GateError("%s line %d has no integer random_seed" % (path, i))
             cfg.setdefault("label", "%s:%d" % (os.path.basename(path), i))
+            if re.search(r"[,\r\n\"]", str(cfg["label"])):
+                # The batch runner writes the label into its CSV unquoted.
+                raise GateError("%s line %d: a label may not hold a comma, quote or newline" % (path, i))
             configs.append(cfg)
     return configs
 
@@ -1035,16 +1091,58 @@ def excerpt(line, col, width=120):
     return ("..." if start else "") + text + ("..." if start + width < len(line) else "")
 
 
+def pick_logs(configs, n_caller, n):
+    """Which configs get a full log and trace diff: `n` of them.
+
+    The caller's own configs first (the card's matches). Then the rest
+    spread over CELLS -- (comp, map, profile) -- so that consecutive picks
+    change the comp and also walk the maps and profiles, instead of a stride
+    that lands on one comp in every cell.
+    """
+    if n <= 0:
+        return []
+    picks = list(range(min(n, n_caller)))
+    rest = list(range(n_caller, len(configs)))
+    if len(picks) >= n or not rest:
+        return picks
+
+    def key(i):
+        c = configs[i]
+        return ("+".join(c.get("team1", [])) + "/" + "+".join(c.get("team2", [])),
+                c.get("map", ""), c.get("ai_profile", ""))
+
+    comps, maps, profiles, first = [], [], [], {}
+    for i in rest:
+        comp, m, prof = key(i)
+        for seen, v in ((comps, comp), (maps, m), (profiles, prof)):
+            if v not in seen:
+                seen.append(v)
+        first.setdefault(key(i), i)
+    order = []
+    for k in range(len(maps) * len(profiles)):
+        for ci, comp in enumerate(comps):
+            j = k + ci
+            cell = (comp, maps[j % len(maps)], profiles[j % len(profiles)])
+            if cell in first and first[cell] not in order:
+                order.append(first[cell])
+    order += [i for i in rest if i not in order]
+    picks += order[: n - len(picks)]
+    return sorted(picks)
+
+
 def csv_counts(path):
-    rows = read_lines(path) or []
-    body = [r.split(",") for r in rows[1:] if r.strip()]
-    winners = [r[4] for r in body if len(r) >= 7]
+    if not os.path.exists(path):
+        rows = []
+    else:
+        with open(path, newline="", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+    winners = [r.get("winner") for r in rows]
     return {
-        "matches": len(body),
+        "matches": len(rows),
         "decisive": sum(1 for w in winners if w in ("team1", "team2")),
         "draws": sum(1 for w in winners if w == "draw"),
         "errors": sum(1 for w in winners if w == "error"),
-        "distinct_durations": len({r[6] for r in body if len(r) >= 7}),
+        "distinct_durations": len({r.get("duration_secs") for r in rows}),
     }
 
 
@@ -1074,12 +1172,17 @@ def run_byte_identity(ctx, target_dir, head):
     extra = parse_counts(args.count)
     if extra and args.logs <= 0:
         raise GateError("--count is counted from the logs; pass --logs N > 0")
-    configs = [] if args.no_preset else default_preset(args.seeds)
+    # The caller's own configs come first: they are the card's matches, the
+    # ones its logs and `--count` are for.
+    configs = []
     batch_files = []
     for path in args.batch or []:
         cs = load_batch(path)
         batch_files.append({"path": os.path.abspath(path), "matches": len(cs)})
         configs.extend(cs)
+    n_caller = len(configs)
+    if not args.no_preset:
+        configs.extend(default_preset(args.seeds))
     if not configs:
         raise GateError("no matches to compare (--no-preset and no --batch)")
     payload = "".join(json.dumps(c, sort_keys=True) + "\n" for c in configs)
@@ -1116,12 +1219,17 @@ def run_byte_identity(ctx, target_dir, head):
     if res.rc != 0:
         out(step_line("FAIL", "byte-identity", res.duration, "the tree's release build failed"))
         return "fail"
-    tree_bin = os.path.join(target_dir, "release", "arenasim")
+    # Copy the binary NOW: under a shared CARGO_TARGET_DIR another checkout's
+    # build can replace target/release/arenasim while this run waits on the
+    # base lock. The copy, with this tree's assets beside it, is what runs.
+    tree_bin_dir = os.path.join(work, "tree-bin")
+    os.makedirs(tree_bin_dir)
+    tree_bin = os.path.join(tree_bin_dir, "arenasim")
+    shutil.copy2(os.path.join(target_dir, "release", "arenasim"), tree_bin)
+    shutil.copytree(os.path.join(ctx.repo.path, "assets"), os.path.join(tree_bin_dir, "assets"))
+    tree_bin_sha = file_sha256(tree_bin)
 
-    picks = []
-    if args.logs > 0:
-        n = min(args.logs, len(configs))
-        picks = sorted({(i * len(configs)) // n for i in range(n)})
+    picks = pick_logs(configs, n_caller, args.logs)
     for i in picks:
         with open(os.path.join(work, "cfg", "%03d.json" % i), "w", encoding="utf-8") as f:
             json.dump(configs[i], f)
@@ -1161,6 +1269,7 @@ def run_byte_identity(ctx, target_dir, head):
             out(step_line("CUT", "byte-identity", time.monotonic() - started,
                           "building base %s; run again to resume" % base[:8]))
             return "incomplete"
+        base_bin_sha = file_sha256(base_bin)
         err = arm(base_bin, "base")
     finally:
         release_lock(lf)
@@ -1206,7 +1315,9 @@ def run_byte_identity(ctx, target_dir, head):
         "base": base, "base_tree": base_tree, "base_source": base_src,
         "batch": {"preset": None if args.no_preset else {"seeds": args.seeds},
                   "files": batch_files, "matches": len(configs), "sha256": batch_sha},
-        "logs": len(picks), "counts": counts,
+        "logs": len(picks), "log_labels": [configs[i].get("label") for i in picks],
+        "counts": counts,
+        "binaries": {"base": base_bin_sha, "tree": tree_bin_sha},
         "count_patterns": spec["counts"], "files_compared": len(pairs),
         "diffs": diffs[:DIFFS_CAP], "diff_total": len(diffs),
         "jobs": jobs, "work": work, "duration": round(duration, 2), "finished": now_iso(),
@@ -1293,7 +1404,7 @@ def evaluate(rec, tc, lock):
 
 def cmd_verify(args, runner):
     repo = Repo(args.repo, runner)
-    store = Store(store_dir(repo.path))
+    store = Store(store_dir(repo.path), create=False)
     if args.tree and args.merged_with:
         raise GateError("pass --tree or --merged-with, not both")
     if args.tree:
@@ -1324,17 +1435,34 @@ def cmd_verify(args, runner):
     bi = rec.get("byte_identity", {})
     chosen = None
     if args.require and "byte-identity" in args.require:
-        want_base = repo.commit_of(args.base) if args.base else None
-        cands = [e for e in bi.values() if (want_base is None or e.get("base") == want_base)]
-        greens = [e for e in cands if step_current(e, tc, lock)]
-        if greens:
-            chosen = max(greens, key=lambda e: e.get("finished", ""))
-        elif cands:
-            last = max(cands, key=lambda e: e.get("finished", ""))
-            problems.append("byte-identity not green: %s" % bi_summary(last))
+        # The base is part of the claim. It defaults to what the tree is
+        # judged against: the ref it was merged with, else origin/main.
+        # `--base any` is the explicit opt-out.
+        if args.base == "any":
+            want_base, base_note = None, "any base (--base any)"
+        elif args.base:
+            want_base = repo.commit_of(args.base)
+            base_note = "%s (--base %s)" % (want_base[:8], args.base)
         else:
-            problems.append("no byte-identity result%s" % (
-                " against %s" % want_base[:8] if want_base else ""))
+            ref = args.merged_with or "origin/main"
+            try:
+                want_base = repo.commit_of(ref)
+            except GateError:
+                raise GateError("no %s to require as the byte-identity base; pass --base" % ref)
+            base_note = "%s (%s)" % (want_base[:8], ref)
+        cands = [e for e in bi.values() if (want_base is None or e.get("base") == want_base)]
+        if cands:
+            # The latest result against the base decides; an older green one
+            # does not mask a newer red one.
+            last = max(cands, key=lambda e: e.get("finished", ""))
+            if step_current(last, tc, lock):
+                chosen = last
+            else:
+                problems.append("byte-identity against %s not green: %s" % (base_note, bi_summary(last)))
+        else:
+            others = sorted({e.get("base", "?")[:8] for e in bi.values()})
+            problems.append("no byte-identity result against %s%s" % (
+                base_note, " (have: %s)" % ", ".join(others) if others else ""))
     if problems:
         print("RED   %s:" % what)
         for p in problems[:6]:
@@ -1344,13 +1472,13 @@ def cmd_verify(args, runner):
     print("GREEN %s: %d steps green under %s, recorded %s"
           % (what, n_required, tc, rec.get("updated", "?")))
     if chosen is not None:
-        print("      byte-identity %s" % bi_summary(chosen))
+        print("      byte-identity %s; required base %s" % (bi_summary(chosen), base_note))
     return EXIT_GREEN
 
 
 def cmd_show(args, runner):
     repo = Repo(args.repo, runner)
-    store = Store(store_dir(repo.path))
+    store = Store(store_dir(repo.path), create=False)
     tree = store.resolve(args.tree, repo) if args.tree else repo.tree_of()
     rec = store.load(tree)
     if rec is None:
@@ -1431,7 +1559,8 @@ def build_parser():
 
     v = sub.add_parser("verify", help="is there a green record for this tree?")
     v.add_argument("--require", action="append", choices=["byte-identity"])
-    v.add_argument("--base", help="with --require byte-identity: against this base")
+    v.add_argument("--base", help="with --require byte-identity: the base it must be against "
+                   "(default: the --merged-with ref, else origin/main; 'any' opts out)")
     v.add_argument("--tree", help="a tree hash, rev or record prefix instead of HEAD's")
     v.add_argument("--merged-with", metavar="REF", help="the tree HEAD would have merged with REF")
 

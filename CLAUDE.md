@@ -1802,7 +1802,9 @@ scripts/gate.py show [--step test:registration_audit]   # the record, or one ste
   files count), and a step whose tree changed under it is discarded. Records
   live in the main checkout's gitignored `.gate-records/`, shared by every
   worktree; each step's full output is a log file the record names. Every
-  integration target is its own step (`test:<target>`).
+  integration target is its own step (`test:<target>`), and it passes only on
+  positive evidence: its own `test result: ok.`, or cargo exiting 0. A target
+  cargo was inside when it died (killed, crashed) is a fail, never a pass.
 - **A tree nobody has checked out** (`run --tree <hash>`, `run --merged-with
   <ref>`) is gated in one cached worktree under the store, on an unreferenced
   commit, with its own `CARGO_TARGET_DIR`: never in your tree. It is kept for
@@ -1813,10 +1815,15 @@ scripts/gate.py show [--step test:registration_audit]   # the record, or one ste
 - **Byte-identity** builds the base (`--base`, default the merge-base of HEAD
   and `origin/main`) in a cached worktree under the store, never in yours, and
   diffs the batch CSV of a preset that fields every class on three maps under
-  both profiles, plus `--logs N` (default 6) full logs and traces. Add a
-  card's own configs with `--batch <jsonl>` (each needs a `random_seed`) and
-  its decisive event with `--count NAME=REGEX`: a zero count, no crit lines or
-  no decisive match fails as VACUOUS, per the section above.
+  both profiles, plus `--logs N` (default 6) full logs and traces: the card's
+  own `--batch <jsonl>` configs first (each needs a `random_seed`), then a
+  spread over the preset's comps, maps and profiles. It runs a copy of the
+  tree's binary taken right after the build. Name the card's decisive event
+  with `--count NAME=REGEX`: a zero count, no crit lines, no decisive match, a
+  missing or errored match fails as VACUOUS, per the section above.
+- **`verify --require byte-identity` requires a base**: the `--merged-with`
+  ref, else `origin/main`, printed with the result; the latest result against
+  it decides. `--base <sha>` names another, `--base any` opts out.
 - Exit 0 green, 1 red, 2 refused, 3 incomplete. Output is one line per step; a
   failure prints its failing test names and a capped tail.
 
