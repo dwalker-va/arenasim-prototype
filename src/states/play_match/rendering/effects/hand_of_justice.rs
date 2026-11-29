@@ -22,6 +22,15 @@
 //! texture, and supersedes it. The stroke's gain is the bench's 2.0
 //! (`SAND_CRESCENT_GAIN`).
 //!
+//! **Departure from the bench (the layout).** The bench draws the client's
+//! arrangement: four untinted white crescents about 0.7 yd long, in front of
+//! the wearer at head height, gone by 300 ms. This draws the engine's Cheap
+//! Shot halo instead, by the card's "use the shipped spec": four 1.75 yd
+//! crescents on a ring of radius 1.05 standing 1.55 yd over the body centre,
+//! on Cheap Shot's pale pink colour track, the last gone at 0.57 s. Which
+//! layout Hand of Justice (and Cheap Shot) should wear is left to the 0.9
+//! milestone review.
+//!
 //! **Where.** The halo stands over the WEARER (the unit that swung), on its
 //! DRAWN body: each crescent carries a [`CrescentAnchor`], and
 //! [`place_anchored_crescents`] stands it at its place relative to the body's
@@ -63,8 +72,10 @@ pub enum ExtraSwingDraw {
     /// Windfury Totem's grey tornado, which the sim spawns where the swing is
     /// queued (`ExtraSwingSource::spawns_windfury_tornado`, `windfury.rs`).
     WindfuryTornado,
-    /// Hand of Justice's crescents over the wearer (this module). Every item
-    /// extra swing is the client's extra attack, 15601, and draws its kit.
+    /// Hand of Justice's crescents over the wearer (this module). In this sim
+    /// every item extra swing carries Hand of Justice's proc (Gressil's by
+    /// design; Classic's Gressil procs no extra attack), so it draws Hand of
+    /// Justice's visual.
     Crescents,
 }
 

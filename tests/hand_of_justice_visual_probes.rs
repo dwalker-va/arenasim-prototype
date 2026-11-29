@@ -470,8 +470,8 @@ fn an_off_hand_proc_draws_the_crescents() {
     assert!(r.seen.crescents.iter().all(|(_, u, _)| *u == r.attacker));
 }
 
-/// Every item extra swing is the client's extra attack (15601) and draws its
-/// crescents: Gressil's as well as Hand of Justice's.
+/// Every item extra swing carries Hand of Justice's proc in this sim (Gressil's
+/// by design), so it draws Hand of Justice's crescents: Gressil's as well.
 #[test]
 fn gressils_extra_swing_draws_the_crescents_too() {
     let r = run(Setup {
@@ -978,13 +978,18 @@ fn only_an_items_landed_extra_swing_draws() {
 }
 
 /// A wearer that is despawned mid-flash leaves its crescents where they last
-/// stood, and they still end on time.
+/// stood, still drawn at the animator's scale frame by frame, and they still
+/// end on time. Control: a twin whose wearer stays draws each crescent at the
+/// same scale on the same frame.
 #[test]
 fn the_crescents_outlive_a_despawned_wearer() {
     let mut h = Harness::new();
-    h.hand_of_justice();
-    h.tick();
-    h.tick();
+    let mut twin = Harness::new();
+    for x in [&mut h, &mut twin] {
+        x.hand_of_justice();
+        x.tick();
+        x.tick();
+    }
     let before: Vec<Vec3> = h
         .crescents()
         .iter()
@@ -992,13 +997,28 @@ fn the_crescents_outlive_a_despawned_wearer() {
         .collect();
     let w = h.wearer;
     h.app.world_mut().entity_mut(w).despawn();
-    h.tick();
-    let after: Vec<Vec3> = h
-        .crescents()
-        .iter()
-        .map(|(_, _, t)| t.translation)
-        .collect();
-    assert_eq!(before, after);
+    let mut shown = 0;
+    for frame in 0..20 {
+        h.tick();
+        twin.tick();
+        let (cs, ts) = (h.crescents(), twin.crescents());
+        assert_eq!(cs.len(), COUNT, "frame {frame}: a crescent was dropped");
+        assert_eq!(ts.len(), COUNT);
+        for (i, ((_, _, c), (_, _, t))) in cs.iter().zip(ts.iter()).enumerate() {
+            assert_eq!(
+                c.translation, before[i],
+                "frame {frame}: crescent {i} moved off where it stood"
+            );
+            assert_eq!(
+                c.scale, t.scale,
+                "frame {frame}: crescent {i} is not drawn at the animator's scale"
+            );
+            if c.scale.x > 0.0 {
+                shown += 1;
+            }
+        }
+    }
+    assert!(shown > 0, "no crescent was showing after the despawn");
     for _ in 0..60 {
         h.tick();
     }
