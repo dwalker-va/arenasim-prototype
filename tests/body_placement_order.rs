@@ -37,7 +37,7 @@ use arenasim::states::{GameState, StatesPlugin};
 
 /// Every `BodyPlacement` system, by name. Adding one, or taking one out, is an
 /// edit here: membership is a judgement the schedule cannot make for itself.
-const PLACEMENTS: [&str; 21] = [
+const PLACEMENTS: [&str; 22] = [
     "place_shield_cards",
     "place_vengeance_hands",
     "place_shadow_hands",
