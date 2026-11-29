@@ -1327,7 +1327,10 @@ def run_byte_identity(ctx, target_dir, head):
     ctx.check_tree()
 
     def mutate(r):
-        r.setdefault("byte_identity", {})[key] = entry
+        results = r.setdefault("byte_identity", {})
+        # A sequence number orders results: two can finish in one second.
+        entry["seq"] = 1 + max([e.get("seq", 0) for e in results.values()] + [0])
+        results[key] = entry
 
     store.update(ctx.tree, mutate)
     summary = bi_summary(entry)
@@ -1454,7 +1457,7 @@ def cmd_verify(args, runner):
         if cands:
             # The latest result against the base decides; an older green one
             # does not mask a newer red one.
-            last = max(cands, key=lambda e: e.get("finished", ""))
+            last = max(cands, key=lambda e: e.get("seq", 0))
             if step_current(last, tc, lock):
                 chosen = last
             else:
