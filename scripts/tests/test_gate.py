@@ -87,6 +87,9 @@ class World:
         self.silent = set()  # targets the fake cargo runs without printing them
         self.ok_then_fail = set()  # targets whose binary prints `ok`, then exits non-zero
         self.metadata_targets = []  # target_directory each `cargo metadata` reported
+        # The environment a cargo started with env=None would inherit. A
+        # fixture, never os.environ: the suite must not read the caller's.
+        self.inherited_env = {}
         self.calls = []  # every streamed command: (cmd, cwd)
         self.captured = []  # every non-git captured command
         self.stream_envs = []  # CARGO_TARGET_DIR each streamed command ran under
@@ -123,8 +126,9 @@ class FakeRunner(gate.Runner):
             p = subprocess.run(cmd, cwd=cwd, env=GIT_ENV, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             return p.returncode, p.stdout.decode(), p.stderr.decode()
         self.w.captured.append(cmd)
-        # Never the caller's environment: only what gate passed, else cwd.
-        target_dir = (env or {}).get("CARGO_TARGET_DIR")
+        # Never os.environ: what gate passed, else what this fake cargo was
+        # told it inherited (World.inherited_env), else cwd.
+        target_dir = (env if env is not None else self.w.inherited_env).get("CARGO_TARGET_DIR")
         if cmd[:2] == ["rustc", "-V"]:
             return 0, self.w.toolchain + "\n", ""
         if cmd[:2] == ["cargo", "metadata"]:
@@ -145,9 +149,9 @@ class FakeRunner(gate.Runner):
 
     def stream(self, cmd, cwd, log_path, timeout=None, env=None):
         self.w.calls.append((cmd, cwd))
-        self.w.stream_envs.append((env or {}).get("CARGO_TARGET_DIR"))
+        self.w.stream_envs.append((env if env is not None else self.w.inherited_env).get("CARGO_TARGET_DIR"))
         if cmd[0] == "cargo":
-            out = self._cargo(cmd, cwd, env or {})
+            out = self._cargo(cmd, cwd, env if env is not None else dict(self.w.inherited_env))
         elif os.path.basename(cmd[0]) == "arenasim":
             out = self._binary(cmd)
         else:
@@ -880,7 +884,8 @@ class MaterialisedTree(GateCase):
     def test_a_callers_cargo_target_dir_never_reaches_the_gate_worktree(self):
         shared = os.path.join(self.tmp, "shared-target")
         saved = os.environ.get("CARGO_TARGET_DIR")
-        os.environ["CARGO_TARGET_DIR"] = shared
+        os.environ["CARGO_TARGET_DIR"] = shared  # what gate reads to build the gate env
+        self.world.inherited_env = {"CARGO_TARGET_DIR": shared}  # what a cargo would inherit
         self.addCleanup(lambda: os.environ.pop("CARGO_TARGET_DIR", None) if saved is None
                         else os.environ.__setitem__("CARGO_TARGET_DIR", saved))
         r = self.gate("run", "--budget", "0", "--merged-with", "main",
