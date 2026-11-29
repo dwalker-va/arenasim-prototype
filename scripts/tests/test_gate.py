@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -71,6 +72,7 @@ class World:
         self.fail_steps = {}  # fixed step name -> lines it prints
         self.fail_tests = {}  # integration target -> failing test names
         self.cut = set()  # fixed steps or targets that run out of time
+        self.cut_cwd = None  # ...only when cargo runs in this directory
         self.durations = {}  # step or target -> seconds it reports taking
         self.plant = {}  # "csv" -> row, "log" -> pick, "trace" -> pick
         self.no_crits = False
@@ -90,7 +92,16 @@ class World:
         # The environment a cargo started with env=None would inherit. A
         # fixture, never os.environ: the suite must not read the caller's.
         self.inherited_env = {}
+        # rustc's incremental cache, modelled in the target dir (AS-518): a
+        # cut leaves a finished session holding the killed run's ThinLTO keys
+        # beside its own objects, and every later link of it fails.
+        self.rustc = False
+        self.published_poison = None  # the step that finds a poisoned session already published
+        self.poison_survives_clean = False
+        self.clean_fails = False
+        self.undefined = None  # a symbol every link reports missing (the code's fault)
         self.calls = []  # every streamed command: (cmd, cwd)
+        self.cleans = []  # every `cargo clean` streamed
         self.captured = []  # every non-git captured command
         self.stream_envs = []  # CARGO_TARGET_DIR each streamed command ran under
 
@@ -102,6 +113,8 @@ class World:
 
 
 def gate_step(cmd):
+    if cmd[1] == "clean":
+        return "clean"
     if cmd[1] == "fmt":
         return "fmt"
     if cmd[1] == "clippy":
@@ -135,7 +148,7 @@ class FakeRunner(gate.Runner):
             meta = {
                 "workspace_root": cwd,
                 "target_directory": target_dir or os.path.join(cwd, "target"),
-                "packages": [{"targets": [
+                "packages": [{"name": "fixture", "targets": [
                     {"name": "fixture", "kind": ["lib"], "src_path": os.path.join(cwd, "src/lib.rs")},
                 ] + [
                     {"name": n, "kind": ["test"], "src_path": os.path.join(cwd, "tests", n + ".rs"),
@@ -164,9 +177,18 @@ class FakeRunner(gate.Runner):
     def _cargo(self, cmd, cwd, env):
         w = self.w
         step = gate_step(cmd)
+        target = env.get("CARGO_TARGET_DIR") or os.path.join(cwd, "target")
+        if step == "clean":
+            return self._clean(cmd, target)
+        cut_here = step in w.cut and (w.cut_cwd is None or cwd == w.cut_cwd)
+        if w.rustc and (cmd[1] == "test" or cut_here):
+            profile = "release" if "--release" in cmd else "debug"
+            linked = self._rustc(step, os.path.join(target, profile), cut_here)
+            if linked is not None:
+                return linked
         if not step.startswith("tests:"):
             secs = w.durations.get(step, 1.0)
-            if step in w.cut:
+            if cut_here:
                 return gate.Outcome(-9, True, [(secs, "Compiling fixture")], secs)
             if step in w.fail_steps:
                 lines = [(secs, ln) for ln in w.fail_steps[step]]
@@ -212,6 +234,83 @@ class FakeRunner(gate.Runner):
                     lines.append((t, "error: test failed, to rerun pass `--test %s`" % n))
                     rc = 101
         return gate.Outcome(rc, False, lines, t)
+
+    # -- the rustc model ------------------------------------------------------
+
+    def _crate_dir(self, profile_dir):
+        return os.path.join(profile_dir, "incremental", "fixture-0abc")
+
+    def _publish(self, cdir, keys, objects):
+        """A finished session: its ThinLTO keys and the build its objects are from."""
+        sess = os.path.join(cdir, "s-1-svh")
+        os.makedirs(sess, exist_ok=True)
+        with open(os.path.join(cdir, "s-1.lock"), "w"):
+            pass
+        for name, text in (("thin-lto-past-keys.bin", keys), ("objects", objects)):
+            with open(os.path.join(sess, name), "w") as f:
+                f.write(text)
+
+    def _rustc(self, step, profile_dir, cut):
+        """What rustc does to the cache; a link outcome, or None to go on."""
+        w = self.w
+        cdir = self._crate_dir(profile_dir)
+        sess = os.path.join(cdir, "s-1-svh")
+        if w.published_poison and step.startswith(w.published_poison):
+            w.published_poison = None
+            self._publish(cdir, keys="build 2", objects="build 1")
+        if cut:
+            # Killed mid-session: the new session hard-links the finished
+            # one's files, rewrites the keys in place (so through the link),
+            # and never finishes.
+            if not os.path.isdir(sess):
+                self._publish(cdir, keys="build 1", objects="build 1")
+            work = os.path.join(cdir, "s-2-working")
+            os.makedirs(work, exist_ok=True)
+            with open(os.path.join(cdir, "s-2.lock"), "w"):
+                pass
+            keys = os.path.join(work, "thin-lto-past-keys.bin")
+            if not os.path.exists(keys):
+                os.link(os.path.join(sess, "thin-lto-past-keys.bin"), keys)
+            with open(keys, "r+") as f:
+                f.write("build 2")
+            return None  # the step's own cut outcome follows
+        # A rustc that runs clears the sessions it finds abandoned...
+        if os.path.isdir(cdir):
+            for n in os.listdir(cdir):
+                if n.endswith("-working"):
+                    shutil.rmtree(os.path.join(cdir, n))
+        # ...and starts from the last finished one, which it trusts.
+        if not os.path.isdir(sess):
+            self._publish(cdir, keys="build 3", objects="build 3")
+        with open(os.path.join(sess, "thin-lto-past-keys.bin")) as f:
+            keys = f.read()
+        with open(os.path.join(sess, "objects")) as f:
+            objects = f.read()
+        missing = None
+        if keys != objects:
+            missing = "__RNvCsfix_7fixture6helper.llvm.3474023440946879996"
+        elif w.undefined:
+            missing = w.undefined
+        if missing is None:
+            return None
+        lines = [(0.0, "   Compiling fixture v0.1.0"),
+                 (0.5, "error: linking with `cc` failed: exit status: 1"),
+                 (0.5, "  = note: Undefined symbols for architecture arm64:"),
+                 (0.5, '            "%s", referenced from:' % missing),
+                 (0.5, "                __RNvCsfix_7fixture4main in alpha-0123.b3ocz.rcgu.o"),
+                 (0.5, "          ld: symbol(s) not found for architecture arm64"),
+                 (0.5, 'error: could not compile `fixture` (test "alpha") due to 1 previous error')]
+        return gate.Outcome(101, False, lines, 0.5)
+
+    def _clean(self, cmd, target):
+        self.w.cleans.append(cmd)
+        if "clean" in self.w.cut:
+            return gate.Outcome(-9, True, [(0.1, "     Removing")], 0.1)
+        if self.w.clean_fails:
+            return gate.Outcome(101, False, [(0.1, "error: failed to remove file")], 0.1)
+        if not self.w.poison_survives_clean:
+            shutil.rmtree(os.path.join(target, "debug", "incremental"), ignore_errors=True)
+        return gate.Outcome(0, False, [(0.1, "     Removed 12 files")], 0.1)
 
     def _binary(self, cmd):
         w = self.w
@@ -272,6 +371,13 @@ class FakeRunner(gate.Runner):
 def _killpg_quietly(pgid):
     try:
         os.killpg(pgid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def _kill_quietly(pid):
+    try:
+        os.kill(pid, signal.SIGKILL)
     except OSError:
         pass
 
@@ -1088,6 +1194,228 @@ class NoEvidenceIsNoPass(GateCase):
         self.assertEqual(self.record()["steps"]["test:beta"]["status"], "pass")
 
 
+class CutPoisonsTheIncrementalCache(GateCase):
+    """AS-518: a cut cargo leaves a crate's incremental cache mixing two builds.
+
+    The fake models rustc (FakeRunner._rustc): a session killed mid-way has
+    rewritten the last finished session's ThinLTO keys through a hard link,
+    and leaves itself behind as `s-*-working`; the next rustc clears it,
+    starts from the poisoned session and fails every link after.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.world.rustc = True
+        self.incremental = os.path.join(self.repo, "target", "debug", "incremental")
+
+    def cut_the_test_build(self):
+        self.world.cut = {"test-build"}
+        r = self.gate("run", "--budget", "0")
+        self.assertEqual(r.code, 3, r)
+        self.world.cut = set()
+        return r
+
+    def test_the_run_after_a_cut_test_build_links_without_a_clean(self):
+        r = self.cut_the_test_build()
+        # Dropped at the cut, in the same call: a cargo run before the next
+        # gate.py would otherwise clear the evidence and publish the poison.
+        self.assertEqual(os.listdir(self.incremental), [])
+        self.assertHas(r, "dropped the incremental cache of 1 crate")
+        self.assertHas(r, "debug/incremental/fixture-0abc")
+        self.world.calls.clear()
+        self.run_green()
+        self.assertEqual(self.world.cleans, [])
+        self.assertEqual(self.world.cargo_steps().count("test-build"), 1)
+
+    def test_a_session_a_killed_cargo_left_is_dropped_before_the_run(self):
+        # Killed outside gate.py (a tool timeout on the caller's own cargo):
+        # nothing has run since, so the session is still there.
+        self.world.cut = {"test-build"}
+        FakeRunner(self.world)._rustc("test-build", os.path.join(self.repo, "target", "debug"), True)
+        self.world.cut = set()
+        self.assertEqual(sorted(os.listdir(os.path.join(self.incremental, "fixture-0abc"))),
+                         ["s-1-svh", "s-1.lock", "s-2-working", "s-2.lock"])
+        r = self.run_green()
+        self.assertHas(r, "dropped the incremental cache of 1 crate")
+        self.assertEqual(self.world.cleans, [])
+
+    def test_a_published_poison_is_cleaned_and_the_step_run_again(self):
+        self.world.published_poison = "test-build"
+        r = self.run_green()
+        self.assertHas(r, "undefined ThinLTO-local symbol")
+        self.assertHas(r, "a stale incremental cache, not the code")
+        self.assertEqual(self.world.cleans, [["cargo", "clean", "--profile", "dev", "-p", "fixture"]])
+        self.assertEqual(self.world.cargo_steps().count("test-build"), 2)
+        self.assertEqual(self.record()["steps"]["test-build"]["status"], "pass")
+
+    def test_a_poison_met_by_a_test_chunk_is_cleaned_there(self):
+        self.world.published_poison = "tests:"
+        r = self.run_green()
+        self.assertEqual(self.world.cargo_steps()[-3:],
+                         ["tests:alpha,beta,gamma", "clean", "tests:alpha,beta,gamma"])
+        self.assertEqual(len(self.world.cleans), 1)
+        self.assertHas(r, "a stale incremental cache, not the code")
+
+    def test_a_poison_a_clean_does_not_cure_is_red_and_named(self):
+        # Every cargo test step after the lib+bins one meets it: one clean per
+        # call, never one a step.
+        self.world.published_poison = "test:lib"
+        self.world.poison_survives_clean = True
+        r = self.gate("run", "--budget", "0")
+        self.assertEqual(r.code, 1, r)
+        self.assertEqual(len(self.world.cleans), 1)
+        steps = self.record()["steps"]
+        self.assertEqual(steps["test-build"]["status"], "pass")
+        for name in ("test:lib+bins", "test:doc", "test:alpha"):
+            self.assertEqual(steps[name]["status"], "fail")
+            self.assertIn("undefined ThinLTO-local symbols after a clean", steps[name]["summary"])
+            self.assertIn("helper.llvm.3474023440946879996", steps[name]["summary"])
+
+    def test_a_clean_that_fails_is_not_retried_and_the_step_is_red_and_named(self):
+        self.world.published_poison = "test-build"
+        self.world.clean_fails = True
+        r = self.gate("run", "--budget", "0")
+        self.assertEqual(r.code, 1, r)
+        self.assertEqual(self.world.cargo_steps(), ["fmt", "build", "clippy", "test-build", "clean"])
+        self.assertIn("which `cargo clean` failed to clear", self.record()["steps"]["test-build"]["summary"])
+
+    def test_a_clean_the_budget_cuts_records_nothing_and_the_next_call_heals(self):
+        self.world.published_poison = "test-build"
+        self.world.cut = {"clean"}
+        r = self.gate("run", "--budget", "0")
+        self.assertEqual(r.code, 3, r)
+        self.assertNotIn("test-build", self.record()["steps"])
+        self.world.cut = set()
+        self.world.calls.clear()
+        self.run_green()
+        self.assertEqual(self.world.cargo_steps()[:3], ["test-build", "clean", "test-build"])
+
+    def test_a_chunk_poison_a_clean_does_not_cure_is_named_on_its_targets(self):
+        self.world.published_poison = "tests:"
+        self.world.poison_survives_clean = True
+        r = self.gate("run", "--budget", "0")
+        self.assertEqual(r.code, 1, r)
+        steps = self.record()["steps"]
+        self.assertEqual(steps["test-build"]["status"], "pass")
+        for n in ("alpha", "beta", "gamma"):
+            self.assertEqual(steps["test:" + n]["status"], "fail")
+            self.assertIn("undefined ThinLTO-local symbols after a clean", steps["test:" + n]["summary"])
+
+    def test_a_missing_symbol_of_the_codes_own_is_red_without_a_clean(self):
+        self.world.undefined = "_a_c_function_nobody_defines"
+        r = self.gate("run", "--budget", "0")
+        self.assertEqual(r.code, 1, r)
+        self.assertEqual(self.world.cleans, [])
+        self.assertNotIn("stale incremental cache", r.out)
+        self.assertEqual(self.record()["steps"]["test-build"]["summary"], "exit 101")
+
+    def test_a_release_link_failure_is_the_codes_even_on_llvm_symbols(self):
+        # A release build keeps no incremental cache: nothing to clean.
+        self.world.fail_steps = {"build": [
+            "  = note: Undefined symbols for architecture arm64:",
+            '            "_helper.llvm.123", referenced from:',
+            "error: could not compile `fixture` (bin \"fixture\") due to 1 previous error"]}
+        r = self.gate("run", "--budget", "0")
+        self.assertEqual(r.code, 1, r)
+        self.assertEqual(self.world.cleans, [])
+        self.assertEqual(self.record()["steps"]["build"]["summary"], "exit 101")
+
+    def test_a_cut_base_build_drops_what_it_left(self):
+        base = sh_git(self.repo, "rev-parse", "HEAD")
+        sh_git(self.repo, "update-ref", "refs/remotes/origin/main", base)
+        sh_git(self.repo, "checkout", "-q", "-b", "card/z")
+        self.write("src/lib.rs", "// the card\n")
+        self.commit("card")
+        self.run_green()
+        base_tree = os.path.join(self.store(), "base-tree")
+        self.world.cut, self.world.cut_cwd = {"build"}, base_tree
+        r = self.gate("run", "--budget", "0", "--byte-identity", "--seeds", "1")
+        self.assertEqual(r.code, 3, r)
+        self.assertEqual(os.listdir(os.path.join(base_tree, "target", "release", "incremental")), [])
+        self.assertHas(r, "release/incremental/fixture-0abc")
+
+    def test_a_cut_tree_build_for_byte_identity_drops_what_it_left(self):
+        base = sh_git(self.repo, "rev-parse", "HEAD")
+        sh_git(self.repo, "update-ref", "refs/remotes/origin/main", base)
+        sh_git(self.repo, "checkout", "-q", "-b", "card/z")
+        self.write("src/lib.rs", "// the card\n")
+        self.commit("card")
+        self.run_green()  # the fixed build is green: byte-identity's is the one cut
+        self.world.cut, self.world.cut_cwd = {"build"}, self.repo
+        r = self.gate("run", "--budget", "0", "--byte-identity", "--seeds", "1")
+        self.assertEqual(r.code, 3, r)
+        self.assertEqual(os.listdir(os.path.join(self.repo, "target", "release", "incremental")), [])
+        self.assertHas(r, "release/incremental/fixture-0abc")
+
+    def test_the_stale_symbol_reader_takes_both_linkers_and_nothing_else(self):
+        lines = [(0, '            "__RNvCs1_3foo6helper.llvm.3474023440946879996", referenced from:'),
+                 (0, "foo.rs:(.text+0x1): undefined reference to `_RNvCs1_3foo3bar.llvm.77'"),
+                 (0, '            "__RNvCs1_3foo6helper.llvm.3474023440946879996", referenced from:'),
+                 (0, '            "_a_c_function", referenced from:'),
+                 (0, "x.rs: undefined reference to `plain_symbol'"),
+                 (0, '            "_almost.llvm.", referenced from:')]
+        self.assertEqual(gate.stale_lto_symbols(lines),
+                         ["__RNvCs1_3foo6helper.llvm.3474023440946879996", "_RNvCs1_3foo3bar.llvm.77"])
+
+    def test_a_live_rustcs_session_is_kept(self):
+        cdir = os.path.join(self.incremental, "fixture-0abc")
+        os.makedirs(os.path.join(cdir, "s-9-working"))
+        holder = hold_rustc_lock(self, os.path.join(cdir, "s-9.lock"))
+        self.assertEqual(gate.drop_cut_sessions(os.path.join(self.repo, "target"), lambda s: None), [])
+        self.assertTrue(os.path.isdir(cdir))
+        holder.kill()
+        holder.wait()
+        self.assertEqual(gate.drop_cut_sessions(os.path.join(self.repo, "target"), lambda s: None),
+                         [os.path.join("debug", "incremental", "fixture-0abc")])
+        self.assertFalse(os.path.exists(cdir))
+
+    def test_a_target_dir_another_cargo_is_building_is_left_alone(self):
+        cdir = os.path.join(self.incremental, "fixture-0abc")
+        os.makedirs(os.path.join(cdir, "s-9-working"))
+        lock = os.path.join(self.repo, "target", "debug", ".cargo-lock")
+        holder = hold_cargo_lock(self, lock)
+        said = []
+        self.assertEqual(gate.drop_cut_sessions(os.path.join(self.repo, "target"), said.append, wait=0.3), [])
+        self.assertTrue(os.path.isdir(cdir))
+        self.assertIn("held by another cargo", said[0])
+        holder.kill()
+        holder.wait()
+        self.assertEqual(len(gate.drop_cut_sessions(os.path.join(self.repo, "target"), said.append)), 1)
+
+    def test_a_cargo_that_lets_go_within_the_wait_is_waited_for(self):
+        cdir = os.path.join(self.incremental, "fixture-0abc")
+        os.makedirs(os.path.join(cdir, "s-9-working"))
+        hold_cargo_lock(self, os.path.join(self.repo, "target", "debug", ".cargo-lock"), secs=1.0)
+        said = []
+        self.assertEqual(gate.drop_cut_sessions(os.path.join(self.repo, "target"), said.append, wait=20),
+                         [os.path.join("debug", "incremental", "fixture-0abc")])
+        self.assertNotIn("held by another cargo", " ".join(said))
+
+
+def _holder(case, path, how, secs=60):
+    """A real process holding `path` locked as rustc (fcntl) or cargo (flock)
+    does, for `secs` seconds."""
+    code = ("import fcntl, os, sys, time\n"
+            "fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT)\n"
+            "fcntl.%s(fd, fcntl.LOCK_EX)\n"
+            "print('held', flush=True)\n"
+            "time.sleep(%r)\n" % (how, secs))
+    p = subprocess.Popen([sys.executable, "-c", code, path], stdout=subprocess.PIPE)
+    case.addCleanup(lambda: p.poll() is None and p.kill())
+    case.addCleanup(p.stdout.close)
+    case.assertEqual(p.stdout.readline().strip(), b"held")
+    return p
+
+
+def hold_rustc_lock(case, path):
+    return _holder(case, path, "lockf")
+
+
+def hold_cargo_lock(case, path, secs=60):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    return _holder(case, path, "flock", secs)
+
+
 class ColourAndReadOnly(GateCase):
     def test_a_failure_tail_has_no_colour_codes(self):
         self.world.fail_steps = {"fmt": ["Diff in src/lib.rs at line 1:", "\x1b[31m-old\x1b(B\x1b[m",
@@ -1558,6 +1886,21 @@ class RealRunner(ScriptTestCase):
         else:
             self.fail("the grandchild sleep outlived the cut")
         self.assertIn("started", [ln for _, ln in res.lines])
+
+    def test_a_cut_returns_only_once_the_whole_group_is_gone(self):
+        # cargo dies on SIGTERM at once; a rustc under it may not. What the cut
+        # left is read as abandoned only once nothing of the group can write.
+        marker = os.path.join(self.tmp, "member.pid")
+        cmd = ["/bin/sh", "-c",
+               "(trap '' TERM; while :; do sleep 0.1; done) & echo $! > %s; echo started; "
+               "trap 'exit 0' TERM; while :; do sleep 0.1; done" % marker]
+        res = gate.Runner().stream(cmd, self.tmp, os.path.join(self.tmp, "log"), timeout=1.0)
+        self.assertTrue(res.timed_out)
+        with open(marker) as f:
+            member = int(f.read())
+        self.addCleanup(lambda: _killpg_quietly(member) or _kill_quietly(member))
+        with self.assertRaises(OSError):
+            os.kill(member, 0)
 
     def test_the_pidfile_names_the_running_group_and_is_removed_after(self):
         pidfile = os.path.join(self.tmp, "child")

@@ -1819,6 +1819,21 @@ scripts/gate.py show [--step test:registration_audit]   # the record, or one ste
   budget (`--budget`) and exits 3 (INCOMPLETE); the next call skips every step
   already green under the same toolchain, `Cargo.lock` and build environment.
   `--force` re-runs.
+- **A cut leaves nothing the next build can mis-link.** rustc opens an
+  incremental session by hard-linking the last finished one, then rewrites its
+  `thin-lto-past-keys.bin` in place, so a rustc killed mid-session leaves that
+  finished session holding keys for objects it does not have. The next build
+  links codegen units of two builds: undefined `.llvm.` symbols, or a binary
+  with another tree's code. rustc publishes a session before it links, so the
+  failure repeats on every build after. After every cut, and before every run,
+  gate.py drops the incremental directory of each crate a killed rustc left
+  mid-session (`s-*-working`, its lock free), under cargo's build lock. A
+  `cargo test` that still fails to link on undefined `.llvm.` symbols met a
+  poison published earlier: gate.py runs `cargo clean --profile dev` for the
+  workspace and the step once more, and says so. If it fails a second time,
+  the step is RED and the output names the cause. Your own cargo killed by a
+  tool timeout can poison your worktree the same way, and the next cargo you
+  run publishes it.
 - **The build environment is part of the key**: `RUSTFLAGS`, `RUSTDOCFLAGS`,
   `CARGO_ENCODED_RUSTFLAGS`, `CARGO_ENCODED_RUSTDOCFLAGS`, `RUSTC`, `RUSTDOC`,
   `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`, `RUSTC_BOOTSTRAP` (exactly those;
