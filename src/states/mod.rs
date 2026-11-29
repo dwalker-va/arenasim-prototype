@@ -1215,8 +1215,8 @@ impl Plugin for StatesPlugin {
         // Talisman's runes, Earthstrike's wolf, Kiss of the Spider's ring and
         // the Dragonspine's fire, each raised as its buff APPEARS in the
         // wearer's `ActiveAuras` (the aura band's level-state idiom, so at
-        // render rate), with the arcane or nature hands, after the cast
-        // hands' own cleanup as Inner Focus's are. Posed in PostUpdate
+        // render rate), with the arcane or nature hands. Chained, so a
+        // one-shot ages the frame it lands. Posed in PostUpdate
         // (`place_trinket_oneshots`). Graphical-only.
         .add_systems(
             Update,
@@ -1225,7 +1225,6 @@ impl Plugin for StatesPlugin {
                 play_match::update_trinket_oneshots,
             )
                 .chain()
-                .after(play_match::cleanup_heal_cast_glows)
                 .after(CombatSystemPhase::CombatResolution)
                 .run_if(in_combat_scene),
         )

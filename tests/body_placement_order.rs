@@ -351,7 +351,12 @@ fn no_hold_runs_in_update() {
 /// effect's probe harness restates in its own chain, so only this sees it
 /// dropped. `Update` systems all run before `PostUpdate`'s, so an ordering
 /// between the two schedules is the schedule's and is not listed.
-const ORDERINGS: [(&str, &str, &str); 36] = [
+const ORDERINGS: [(&str, &str, &str); 37] = [
+    (
+        "spawn_trinket_oneshots",
+        "update_trinket_oneshots",
+        "a trinket one-shot ages the frame it lands, so its age is frames x dt",
+    ),
     (
         "handle_camera_input",
         "update_camera_position",
