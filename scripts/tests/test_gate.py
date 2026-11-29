@@ -203,9 +203,12 @@ class FakeRunner(gate.Runner):
                "[ 20.00s] [DEATH] Mage has died"]
         if side == "tree" and w.plant.get("log") == pick:
             log[2] = log[2].replace("80", "81")
-        trace = ['{"kind":"ability_decision","seed":%d}' % c["random_seed"]]
+        pad = "x" * 400  # a real trace line is kilobytes long
+        trace = ['{"kind":"ability_decision","pad":"%s","seed":%d}' % (pad, c["random_seed"])]
         if side == "tree" and w.plant.get("trace") == pick:
             trace.append('{"kind":"extra"}')
+        if side == "tree" and w.plant.get("trace_late") == pick:
+            trace[0] = trace[0].replace('"seed"', '"SEED"')
         with open(out, "w") as f:
             f.write("\n".join(log) + "\n")
         with open(out[: -len(".txt")] + "_trace.jsonl", "w") as f:
@@ -596,6 +599,14 @@ class ByteIdentity(GateCase):
         r = self.gate("verify", "--require", "byte-identity")
         self.assertEqual(r.code, 1, r)
         self.assertHas(r, "byte-identity not green")
+
+    def test_a_difference_deep_in_a_long_line_is_shown_where_it_is(self):
+        self.world.plant = {"trace_late": 0}
+        r = self.bi()
+        self.assertEqual(r.code, 1, r)
+        self.assertHas(r, "000_trace.jsonl line 1 col 438")
+        self.assertHas(r, '"SEED":9001')
+        self.assertHas(r, '"seed":9001')
 
     def test_no_crit_lines_is_vacuous(self):
         self.world.no_crits = True

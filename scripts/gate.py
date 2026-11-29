@@ -928,10 +928,20 @@ def diff_pairs(pairs):
         if la == lb:
             continue
         n = next((i for i, (x, y) in enumerate(zip(la, lb)) if x != y), min(len(la), len(lb)))
-        diffs.append({"file": label, "line": n + 1,
-                      "base": (la[n] if n < len(la) else "<end>")[:160],
-                      "tree": (lb[n] if n < len(lb) else "<end>")[:160]})
+        a = la[n] if n < len(la) else "<end>"
+        b = lb[n] if n < len(lb) else "<end>"
+        col = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+        diffs.append({"file": label, "line": n + 1, "column": col + 1,
+                      "base": excerpt(a, col), "tree": excerpt(b, col)})
     return diffs
+
+
+def excerpt(line, col, width=120):
+    """The part of a long line around its first difference (a trace line is
+    kilobytes long, and its first 160 characters are the same on both sides)."""
+    start = max(0, col - 40)
+    text = line[start:start + width]
+    return ("..." if start else "") + text + ("..." if start + width < len(line) else "")
 
 
 def csv_counts(path):
@@ -1133,7 +1143,8 @@ def run_byte_identity(ctx, target_dir, head):
         if err:
             out("      %s; see %s" % (err, log_path))
         for d in diffs[:DIFFS_CAP]:
-            out("      %s line %d: base %r | tree %r" % (d["file"], d["line"], d["base"], d["tree"]))
+            out("      %s line %d col %d: base %r | tree %r"
+                % (d["file"], d["line"], d.get("column", 1), d["base"], d["tree"]))
         if len(diffs) > DIFFS_CAP:
             out("      (+%d more differing files)" % (len(diffs) - DIFFS_CAP))
         for v in vacuous:
