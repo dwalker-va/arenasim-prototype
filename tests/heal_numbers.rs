@@ -279,18 +279,6 @@ fn held(secs: f32) -> Aura {
     }
 }
 
-/// An armor buff of nothing, for `secs`: an aura that changes nothing.
-fn inert(secs: f32) -> Aura {
-    Aura {
-        effect_type: AuraType::ArmorIncrease,
-        duration: secs,
-        magnitude: 0.0,
-        break_on_damage_threshold: -1.0,
-        ability_name: "Staged Inert".into(),
-        ..Default::default()
-    }
-}
-
 /// `caster`'s aura of `ability` on `target`, as the ability applies it.
 fn aura_of(world: &mut World, ability: AbilityType, target: Entity, caster: Entity) -> Aura {
     let def = world
@@ -781,7 +769,8 @@ const FELHUNTER: Unit = Unit::pet_of(1, 0);
 const FELHUNTER_ID: &str = "Team 1 Felhunter #1";
 
 /// A Warlock slowed by the held Mage's Frostbolt, its Felhunter `missing`
-/// below full at its side, the Felhunter's next floating text due in slot 1
+/// below full at its side and wearing no aura (AS-521), the Felhunter's next
+/// floating text due in slot 1
 /// of its pattern: the Felhunter devours the slow as the gates open, and
 /// Devour Magic heals it (`process_dispels`). Returns the run and the stamp
 /// of the devour.
@@ -799,9 +788,6 @@ fn devour(missing_health: f32) -> (Run, String) {
         .place(FOE, 30.0, 0.0)
         .aura(FOE, held(7.0))
         .world(missing(FELHUNTER, missing_health))
-        // `process_dispels` heals only a unit that carries `ActiveAuras`, so
-        // the Felhunter wears an aura that does nothing.
-        .aura(FELHUNTER, inert(7.0))
         .world(|world| {
             let e = FELHUNTER.entity(world);
             world

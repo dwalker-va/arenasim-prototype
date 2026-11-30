@@ -1,0 +1,175 @@
+//! AS-521 — Devour Magic heals its Felhunter every time it devours, whether
+//! or not the Felhunter carries an aura of its own.
+//!
+//! `update_auras` removes an empty `ActiveAuras`, so a Felhunter wearing no
+//! aura has none; `process_dispels` used to look the heal's target up through
+//! a query that required one, and dropped the heal silently. Staged here: a
+//! Warlock slowed by a held Mage's Frostbolt, its Felhunter at half health
+//! beside it. The Felhunter devours the slow as the gates open and heals for
+//! a tenth of its maximum health — bare, and (the pair) wearing an aura that
+//! does nothing, for the same amount. The control lands no slow: nothing is
+//! devoured, and the Felhunter is not healed.
+
+mod common;
+
+use arenasim::headless::{FrameObservation, HeadlessMatchConfig, Stage, Unit};
+use arenasim::states::play_match::components::{Aura, AuraType, Combatant, PetType};
+use arenasim::states::play_match::AbilityType;
+use common::staged::{play, Played};
+
+const LOCK: Unit = Unit::new(1, 0);
+const FELHUNTER: Unit = Unit::pet_of(1, 0);
+const FOE: Unit = Unit::new(2, 0);
+const FELHUNTER_ID: &str = "Team 1 Felhunter #1";
+const DEVOURED: &str = "[DEVOUR] Frostbolt removed from Team 1 Warlock #1";
+
+/// A stun no damage breaks, for `secs`.
+fn held(secs: f32) -> Aura {
+    Aura {
+        effect_type: AuraType::Stun,
+        duration: secs,
+        break_on_damage_threshold: -1.0,
+        ability_name: "Staged Stun".into(),
+        ..Default::default()
+    }
+}
+
+/// An armor buff of nothing, for `secs`: an aura that changes nothing.
+fn inert(secs: f32) -> Aura {
+    Aura {
+        effect_type: AuraType::ArmorIncrease,
+        duration: secs,
+        magnitude: 0.0,
+        break_on_damage_threshold: -1.0,
+        ability_name: "Staged Inert".into(),
+        ..Default::default()
+    }
+}
+
+/// The staged match. `slowed`: the Mage's Frostbolt lands on the Warlock, so
+/// the Felhunter has something to devour. `wearing`: the Felhunter carries
+/// an aura that does nothing.
+fn devour(slowed: bool, wearing: bool) -> Played {
+    let config = HeadlessMatchConfig {
+        team1: vec!["Warlock".into()],
+        team2: vec!["Mage".into()],
+        random_seed: Some(521),
+        max_duration_secs: 2.0,
+        ..Default::default()
+    };
+    let mut stage = Stage::new()
+        .place(LOCK, -10.0, 0.0)
+        .place(FELHUNTER, -8.0, 2.0)
+        .place(FOE, 30.0, 0.0)
+        .aura(FOE, held(7.0))
+        .world(|world| {
+            let e = FELHUNTER.entity(world);
+            let mut c = world.get_mut::<Combatant>(e).unwrap();
+            c.current_health = c.max_health * 0.5;
+        });
+    if wearing {
+        stage = stage.aura(FELHUNTER, inert(7.0));
+    }
+    if slowed {
+        stage = stage.land(LOCK, AbilityType::Frostbolt, FOE);
+    }
+    play(config, stage)
+}
+
+/// The Felhunter as each staged frame observed it.
+fn felhunter_frames(played: &Played) -> Vec<&arenasim::headless::runner::ObservedCombatant> {
+    played
+        .staged_frames()
+        .map(|f: &FrameObservation| {
+            f.combatants
+                .values()
+                .find(|c| c.team == 1 && c.pet_type == Some(PetType::Felhunter))
+                .expect("the Felhunter")
+        })
+        .collect()
+}
+
+/// What the Felhunter's devour did: (its heal lines' amounts, the health it
+/// gained over the staged frames, a tenth of its maximum health, whether it
+/// wore any aura on a staged frame).
+struct Devoured {
+    devours: usize,
+    heals: Vec<String>,
+    gained: f32,
+    tenth: f32,
+    wore_an_aura: bool,
+}
+
+fn read(played: &Played) -> Devoured {
+    let frames = felhunter_frames(played);
+    let first = frames.first().expect("a staged frame");
+    let last = frames.last().expect("a staged frame");
+    let prefix = format!("[DEVOUR] {FELHUNTER_ID} heals for ");
+    Devoured {
+        devours: played.log.lines().filter(|l| l.contains(DEVOURED)).count(),
+        heals: played
+            .log
+            .lines()
+            .filter_map(|l| {
+                let at = l.find(&prefix)? + prefix.len();
+                let rest = &l[at..];
+                Some(rest[..rest.find(' ')?].to_string())
+            })
+            .collect(),
+        gained: last.current_health - first.current_health,
+        tenth: first.max_health * 0.10,
+        wore_an_aura: frames.iter().any(|c| !c.aura_types.is_empty()),
+    }
+}
+
+/// A bare Felhunter — no aura on any staged frame, so no `ActiveAuras` —
+/// devours its Warlock's slow and is healed for a tenth of its maximum
+/// health: the log says so, and its health rises by that much.
+#[test]
+fn a_felhunter_with_no_aura_is_healed_by_its_devour() {
+    let played = devour(true, false);
+    let d = read(&played);
+    assert!(!d.wore_an_aura, "the Felhunter wore no aura");
+    assert_eq!(d.devours, 1, "one devour:\n{}", played.log);
+    assert_eq!(
+        d.heals,
+        vec![format!("{:.0}", d.tenth)],
+        "one Devour Magic heal:\n{}",
+        played.log
+    );
+    assert!(
+        (d.gained - d.tenth).abs() < 1e-3,
+        "the Felhunter gained {} health, its heal {}",
+        d.gained,
+        d.tenth
+    );
+}
+
+/// The pair: the same Felhunter wearing an aura that does nothing is healed
+/// exactly as much.
+#[test]
+fn a_felhunter_wearing_an_aura_is_healed_the_same() {
+    let bare = read(&devour(true, false));
+    let played = devour(true, true);
+    let d = read(&played);
+    assert!(d.wore_an_aura, "the Felhunter wore its aura");
+    assert_eq!(d.devours, 1, "one devour:\n{}", played.log);
+    assert_eq!(
+        d.heals,
+        vec![format!("{:.0}", d.tenth)],
+        "one Devour Magic heal:\n{}",
+        played.log
+    );
+    assert_eq!((d.gained, d.heals), (bare.gained, bare.heals));
+}
+
+/// The control: no slow on the Warlock, so nothing is devoured and the
+/// Felhunter's health does not move.
+#[test]
+fn with_nothing_to_devour_the_felhunter_is_not_healed() {
+    let played = devour(false, false);
+    let d = read(&played);
+    assert_eq!(d.devours, 0, "no devour:\n{}", played.log);
+    assert!(d.heals.is_empty(), "no heal:\n{}", played.log);
+    assert_eq!(d.gained, 0.0);
+}

@@ -1725,7 +1725,7 @@ pub fn process_hot_ticks(
     mut combat_log: ResMut<CombatLog>,
     dampening: Res<ArenaDampening>,
     mut combatants_with_auras: Query<(Entity, &mut Combatant, &Transform, &mut ActiveAuras)>,
-    combatants_without_auras: Query<(Entity, &Combatant), Without<ActiveAuras>>,
+    mut combatants_without_auras: Query<(Entity, &mut Combatant), Without<ActiveAuras>>,
     pet_query: Query<&Pet>,
     mut fct_states: Query<&mut FloatingTextState>,
     celebration: Option<Res<VictoryCelebration>>,
@@ -1917,9 +1917,12 @@ pub fn process_hot_ticks(
         );
     }
 
-    // Third pass: update caster healing_done stats
+    // Third pass: update caster healing_done stats. A caster with no auras of
+    // its own is in the other query, and is credited all the same.
     for (caster_entity, healing) in caster_healing_updates {
         if let Ok((_, mut caster, _, _)) = combatants_with_auras.get_mut(caster_entity) {
+            credit_healing_done(&mut caster, healing);
+        } else if let Ok((_, mut caster)) = combatants_without_auras.get_mut(caster_entity) {
             credit_healing_done(&mut caster, healing);
         }
     }
