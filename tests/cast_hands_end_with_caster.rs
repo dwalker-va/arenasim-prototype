@@ -1,0 +1,386 @@
+//! Every cast-hand family ends with its caster's hands (AS-513).
+//!
+//! A cast-hand rig (`rendering/effects/heal_cast.rs`) is a [`HealCastHand`]
+//! of one family — Holy, Nature, Arcane, Frost, HolyFlash or Shadow — in one
+//! phase: the precast loop of a cast bar, or the launch that plays on after
+//! it (a hard cast's landing, or an instant's flash alone). Whatever the
+//! family and the phase, the rig goes the frame its caster dies, is
+//! polymorphed (the sheep has no hands), is cycloned (lifted out of the
+//! fight, its cast stopped) or is despawned: `caster_keeps_its_hands`, asked
+//! by `cleanup_heal_cast_glows` of every rig.
+//!
+//! Each case is staged so the rule is the only thing that can end it: a loop
+//! keeps its `CastingState` (the cast's own end would otherwise stop it), and
+//! a launch is caught a few frames in, well inside its own lifetime. Each
+//! fate is paired with its control, the same caster left alone, which keeps
+//! its hands.
+
+use std::time::Duration;
+
+use bevy::prelude::*;
+use bevy::time::TimeUpdateStrategy;
+
+use arenasim::states::play_match::abilities::AbilityType;
+use arenasim::states::play_match::ability_config::AbilityDefinitions;
+use arenasim::states::play_match::components::{
+    ActiveAuras, Aura, AuraType, CastEnding, CastEndingKind, CastingState, Combatant,
+    HealCastBurstMote, HealCastHand, HealCastKind, HealCastLeaf, HealCastPhase, HealCastPiece,
+    InstantAbilityFired, LandedCast, PolymorphedVisual, VisualBody,
+};
+use arenasim::states::play_match::{
+    billboard_heal_cast_glows, caster_keeps_its_hands, cleanup_heal_cast_glows,
+    consume_cast_ending_signals, consume_heal_cast_endings, heal_cast_flare_secs,
+    spawn_heal_cast_glows, spawn_instant_cast_hands, update_heal_cast_glows,
+    update_heal_cast_posture,
+};
+use arenasim::CharacterClass;
+
+const TICK: Duration = Duration::from_millis(16);
+
+struct Harness {
+    app: App,
+}
+
+impl Harness {
+    /// The graphical hand chain in production order (`heal_cast_visual_probes`'s).
+    fn new() -> Self {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::asset::AssetPlugin::default(),
+            bevy::transform::TransformPlugin,
+        ));
+        app.init_asset::<Mesh>();
+        app.init_asset::<StandardMaterial>();
+        app.init_asset::<Image>();
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(TICK));
+        app.insert_resource(AbilityDefinitions::default());
+        app.add_systems(
+            Update,
+            (
+                consume_heal_cast_endings,
+                spawn_instant_cast_hands,
+                consume_cast_ending_signals,
+                spawn_heal_cast_glows,
+                update_heal_cast_glows,
+                cleanup_heal_cast_glows,
+                update_heal_cast_posture,
+                billboard_heal_cast_glows,
+            )
+                .chain(),
+        );
+        Harness { app }
+    }
+
+    fn tick(&mut self, frames: u32) {
+        for _ in 0..frames {
+            self.app.update();
+        }
+    }
+
+    /// A caster with the rendered hierarchy `spawn_combatant` builds.
+    fn caster(&mut self, class: CharacterClass) -> Entity {
+        let caster = self
+            .app
+            .world_mut()
+            .spawn((
+                Combatant::new(0, 0, class),
+                ActiveAuras::default(),
+                Transform::from_translation(Vec3::new(0.0, 1.0, 0.0)),
+            ))
+            .id();
+        let body = self
+            .app
+            .world_mut()
+            .spawn((VisualBody { rest_y: 0.0 }, Transform::default()))
+            .id();
+        self.app.world_mut().entity_mut(caster).add_child(body);
+        caster
+    }
+
+    fn begin_cast(&mut self, caster: Entity, ability: AbilityType) {
+        let cast_time = AbilityDefinitions::default()
+            .get_unchecked(&ability)
+            .cast_time;
+        self.app
+            .world_mut()
+            .entity_mut(caster)
+            .insert(CastingState::new(ability, caster, cast_time));
+    }
+
+    /// A cast bar lands: its state goes and its `Landed` marker is spawned.
+    fn land_cast(&mut self, caster: Entity) {
+        self.app
+            .world_mut()
+            .entity_mut(caster)
+            .remove::<CastingState>();
+        self.app.world_mut().spawn(CastEnding {
+            caster,
+            kind: CastEndingKind::Landed,
+        });
+    }
+
+    /// An instant lands the way its ability announces itself: its
+    /// `InstantAbilityFired` marker, or a zero-length cast's `Landed` one.
+    fn land_instant(&mut self, caster: Entity, ability: AbilityType) {
+        if InstantAbilityFired::is_spawned_for(ability) {
+            self.app.world_mut().spawn(InstantAbilityFired {
+                caster,
+                target: Some(caster),
+                ability,
+                is_crit: false,
+            });
+        } else {
+            self.app.world_mut().spawn((
+                CastEnding {
+                    caster,
+                    kind: CastEndingKind::Landed,
+                },
+                LandedCast { ability },
+            ));
+        }
+    }
+
+    fn rigs(&mut self) -> Vec<(HealCastKind, HealCastPhase)> {
+        let mut q = self.app.world_mut().query::<&HealCastHand>();
+        q.iter(self.app.world())
+            .map(|r| (r.kind, r.phase))
+            .collect()
+    }
+
+    fn count<C: Component>(&mut self) -> usize {
+        let mut q = self.app.world_mut().query::<&C>();
+        q.iter(self.app.world()).count()
+    }
+}
+
+/// How a rig is staged: its loop mid-cast, a cast bar's launch, or an
+/// instant's flash.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Stage {
+    Loop,
+    Launch,
+    Flash,
+}
+
+/// The casts each family is staged with, in each phase it plays. A family
+/// with no precast loop (Arcane, Frost, HolyFlash) only ever flashes. The
+/// match has no wildcard: a new family does not compile until it names its
+/// cases here.
+fn cases(kind: HealCastKind) -> &'static [(CharacterClass, AbilityType, Stage)] {
+    use AbilityType as A;
+    use CharacterClass as C;
+    match kind {
+        HealCastKind::Holy => &[
+            (C::Priest, A::FlashHeal, Stage::Loop),
+            (C::Priest, A::FlashHeal, Stage::Launch),
+            (C::Priest, A::PowerWordShield, Stage::Flash),
+        ],
+        HealCastKind::Nature => &[
+            (C::Shaman, A::LesserHealingWave, Stage::Loop),
+            (C::Shaman, A::LesserHealingWave, Stage::Launch),
+            (C::Druid, A::Rejuvenation, Stage::Flash),
+        ],
+        HealCastKind::Arcane => &[(C::Druid, A::Moonfire, Stage::Flash)],
+        HealCastKind::Frost => &[(C::Mage, A::IceBarrier, Stage::Flash)],
+        HealCastKind::HolyFlash => &[(C::Priest, A::HolyNova, Stage::Flash)],
+        HealCastKind::Shadow => &[
+            (C::Priest, A::MindBlast, Stage::Loop),
+            (C::Warlock, A::Shadowbolt, Stage::Launch),
+            (C::Priest, A::ShadowWordPain, Stage::Flash),
+        ],
+    }
+}
+
+const KINDS: [HealCastKind; 6] = [
+    HealCastKind::Holy,
+    HealCastKind::Nature,
+    HealCastKind::Arcane,
+    HealCastKind::Frost,
+    HealCastKind::HolyFlash,
+    HealCastKind::Shadow,
+];
+
+/// What happens to the caster once its hands are up.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fate {
+    Control,
+    Dies,
+    Sheeped,
+    Cycloned,
+    Despawned,
+}
+
+const FATES: [Fate; 5] = [
+    Fate::Control,
+    Fate::Dies,
+    Fate::Sheeped,
+    Fate::Cycloned,
+    Fate::Despawned,
+];
+
+/// `ability`'s hands, staged at `stage` on a fresh `class` caster: two rigs
+/// of `kind`, in the phase the stage plays.
+fn staged(
+    kind: HealCastKind,
+    class: CharacterClass,
+    ability: AbilityType,
+    stage: Stage,
+) -> (Harness, Entity) {
+    let label = format!("{kind:?} {ability:?} {stage:?}");
+    assert_eq!(
+        HealCastKind::for_ability(ability),
+        Some(kind),
+        "{label}: routes to its family"
+    );
+    let mut h = Harness::new();
+    let caster = h.caster(class);
+    match stage {
+        Stage::Loop => {
+            h.begin_cast(caster, ability);
+            h.tick(10);
+        }
+        Stage::Launch => {
+            h.begin_cast(caster, ability);
+            h.tick(10);
+            h.land_cast(caster);
+            h.tick(3);
+        }
+        Stage::Flash => {
+            h.land_instant(caster, ability);
+            h.tick(3);
+        }
+    }
+    let rigs = h.rigs();
+    assert_eq!(rigs.len(), 2, "{label}: both hands are up");
+    for (rig_kind, phase) in rigs {
+        assert_eq!(rig_kind, kind, "{label}");
+        let looping = matches!(phase, HealCastPhase::Loop);
+        assert_eq!(looping, stage == Stage::Loop, "{label}: {phase:?}");
+        if let HealCastPhase::Flare { remaining } = phase {
+            // Caught well inside its own life, so only the rule can end it.
+            assert!(
+                remaining > 0.1 && remaining < heal_cast_flare_secs(kind),
+                "{label}: {remaining}s of the launch left"
+            );
+        }
+    }
+    (h, caster)
+}
+
+fn befall(h: &mut Harness, caster: Entity, fate: Fate) {
+    let world = h.app.world_mut();
+    match fate {
+        Fate::Control => {}
+        Fate::Dies => world.get_mut::<Combatant>(caster).unwrap().current_health = 0.0,
+        Fate::Sheeped => {
+            world.entity_mut(caster).insert(PolymorphedVisual);
+            world
+                .get_mut::<ActiveAuras>(caster)
+                .unwrap()
+                .auras
+                .push(Aura {
+                    effect_type: AuraType::Polymorph,
+                    duration: 8.0,
+                    ability_name: "Polymorph".into(),
+                    ..Default::default()
+                });
+        }
+        Fate::Cycloned => world
+            .get_mut::<ActiveAuras>(caster)
+            .unwrap()
+            .auras
+            .push(Aura {
+                effect_type: AuraType::Cyclone,
+                duration: 6.0,
+                ability_name: "Cyclone".into(),
+                ..Default::default()
+            }),
+        Fate::Despawned => {
+            world.entity_mut(caster).despawn();
+        }
+    }
+}
+
+/// Every family, in every phase it plays, ends the frame its caster dies, is
+/// sheeped, is cycloned or is despawned — pieces, leaves and launch motes
+/// with it — and the control keeps both hands.
+#[test]
+fn every_hand_family_ends_with_its_casters_hands() {
+    let mut staged_cases = 0;
+    for kind in KINDS {
+        for &(class, ability, stage) in cases(kind) {
+            for fate in FATES {
+                let label = format!("{kind:?} {ability:?} {stage:?} {fate:?}");
+                let (mut h, caster) = staged(kind, class, ability, stage);
+                befall(&mut h, caster, fate);
+                h.tick(1);
+                if fate == Fate::Control {
+                    assert_eq!(h.rigs().len(), 2, "{label}: the control keeps its hands");
+                    continue;
+                }
+                assert_eq!(h.rigs(), vec![], "{label}: the hands go");
+                assert_eq!(h.count::<HealCastPiece>(), 0, "{label}: pieces");
+                assert_eq!(h.count::<HealCastLeaf>(), 0, "{label}: leaves");
+                assert_eq!(h.count::<HealCastBurstMote>(), 0, "{label}: launch motes");
+                staged_cases += 1;
+            }
+        }
+    }
+    // 12 staged casts, four fates each.
+    assert_eq!(staged_cases, 12 * 4, "every case was staged and ended");
+}
+
+/// A stunned caster keeps its launch: the rule is about hands, not crowd
+/// control, and a stunned body still has them.
+#[test]
+fn a_stunned_caster_keeps_its_launch() {
+    let (mut h, caster) = staged(
+        HealCastKind::Holy,
+        CharacterClass::Priest,
+        AbilityType::PowerWordShield,
+        Stage::Flash,
+    );
+    h.app
+        .world_mut()
+        .get_mut::<ActiveAuras>(caster)
+        .unwrap()
+        .auras
+        .push(Aura {
+            effect_type: AuraType::Stun,
+            duration: 4.0,
+            ability_name: "Hammer of Justice".into(),
+            ..Default::default()
+        });
+    h.tick(1);
+    assert_eq!(h.rigs().len(), 2, "a stun leaves the hands alone");
+}
+
+/// The rule itself: alive, not a sheep, not cycloned. A Cyclone on a corpse
+/// (aura processing skips the dead) is still no hands.
+#[test]
+fn the_rule_is_alive_unsheeped_and_uncycloned() {
+    let alive = Combatant::new(0, 0, CharacterClass::Priest);
+    let mut dead = Combatant::new(0, 0, CharacterClass::Priest);
+    dead.current_health = 0.0;
+    let cyclone = ActiveAuras {
+        auras: vec![Aura {
+            effect_type: AuraType::Cyclone,
+            duration: 6.0,
+            ..Default::default()
+        }],
+    };
+    let stun = ActiveAuras {
+        auras: vec![Aura {
+            effect_type: AuraType::Stun,
+            duration: 4.0,
+            ..Default::default()
+        }],
+    };
+    assert!(caster_keeps_its_hands(&alive, false, None));
+    assert!(caster_keeps_its_hands(&alive, false, Some(&stun)));
+    assert!(!caster_keeps_its_hands(&dead, false, None));
+    assert!(!caster_keeps_its_hands(&alive, true, None));
+    assert!(!caster_keeps_its_hands(&alive, false, Some(&cyclone)));
+    assert!(!caster_keeps_its_hands(&dead, false, Some(&cyclone)));
+}
