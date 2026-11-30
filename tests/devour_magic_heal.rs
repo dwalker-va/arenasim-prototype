@@ -7,13 +7,15 @@
 //! Warlock slowed by a held Mage's Frostbolt, its Felhunter at half health
 //! beside it. The Felhunter devours the slow as the gates open and heals for
 //! a tenth of its maximum health — bare, and (the pair) wearing an aura that
-//! does nothing, for the same amount. The control lands no slow: nothing is
-//! devoured, and the Felhunter is not healed.
+//! does nothing, for the same amount. Under a healing cut it is healed for
+//! the cut amount: the heal still lands through `apply_healing`, with the
+//! Felhunter's auras. The control lands no slow: nothing is devoured, and the
+//! Felhunter is not healed.
 
 mod common;
 
 use arenasim::headless::{FrameObservation, HeadlessMatchConfig, Stage, Unit};
-use arenasim::states::play_match::components::{Aura, AuraType, Combatant, PetType};
+use arenasim::states::play_match::components::{Aura, AuraType, Combatant, DispelType, PetType};
 use arenasim::states::play_match::AbilityType;
 use common::staged::{play, Played};
 
@@ -46,10 +48,24 @@ fn inert(secs: f32) -> Aura {
     }
 }
 
+/// A healing cut to `remainder` of every heal, for `secs`, that no dispel
+/// takes (so the Felhunter devours the Warlock's slow, not this).
+fn healing_cut(remainder: f32, secs: f32) -> Aura {
+    Aura {
+        effect_type: AuraType::HealingReduction,
+        duration: secs,
+        magnitude: remainder,
+        break_on_damage_threshold: -1.0,
+        ability_name: "Staged Cut".into(),
+        dispel_type: DispelType::Physical,
+        ..Default::default()
+    }
+}
+
 /// The staged match. `slowed`: the Mage's Frostbolt lands on the Warlock, so
-/// the Felhunter has something to devour. `wearing`: the Felhunter carries
-/// an aura that does nothing.
-fn devour(slowed: bool, wearing: bool) -> Played {
+/// the Felhunter has something to devour. `wearing`: an aura the Felhunter
+/// carries.
+fn devour(slowed: bool, wearing: Option<Aura>) -> Played {
     let config = HeadlessMatchConfig {
         team1: vec!["Warlock".into()],
         team2: vec!["Mage".into()],
@@ -67,8 +83,8 @@ fn devour(slowed: bool, wearing: bool) -> Played {
             let mut c = world.get_mut::<Combatant>(e).unwrap();
             c.current_health = c.max_health * 0.5;
         });
-    if wearing {
-        stage = stage.aura(FELHUNTER, inert(7.0));
+    if let Some(aura) = wearing {
+        stage = stage.aura(FELHUNTER, aura);
     }
     if slowed {
         stage = stage.land(LOCK, AbilityType::Frostbolt, FOE);
@@ -127,7 +143,7 @@ fn read(played: &Played) -> Devoured {
 /// health: the log says so, and its health rises by that much.
 #[test]
 fn a_felhunter_with_no_aura_is_healed_by_its_devour() {
-    let played = devour(true, false);
+    let played = devour(true, None);
     let d = read(&played);
     assert!(!d.wore_an_aura, "the Felhunter wore no aura");
     assert_eq!(d.devours, 1, "one devour:\n{}", played.log);
@@ -149,8 +165,8 @@ fn a_felhunter_with_no_aura_is_healed_by_its_devour() {
 /// exactly as much.
 #[test]
 fn a_felhunter_wearing_an_aura_is_healed_the_same() {
-    let bare = read(&devour(true, false));
-    let played = devour(true, true);
+    let bare = read(&devour(true, None));
+    let played = devour(true, Some(inert(7.0)));
     let d = read(&played);
     assert!(d.wore_an_aura, "the Felhunter wore its aura");
     assert_eq!(d.devours, 1, "one devour:\n{}", played.log);
@@ -163,11 +179,32 @@ fn a_felhunter_wearing_an_aura_is_healed_the_same() {
     assert_eq!((d.gained, d.heals), (bare.gained, bare.heals));
 }
 
+/// A Felhunter under a healing cut to half is healed for half its devour's
+/// heal: the cut applies, as to every heal.
+#[test]
+fn a_felhunters_devour_heal_meets_its_healing_cut() {
+    let played = devour(true, Some(healing_cut(0.5, 7.0)));
+    let d = read(&played);
+    assert_eq!(d.devours, 1, "one devour:\n{}", played.log);
+    assert_eq!(
+        d.heals,
+        vec![format!("{:.0}", d.tenth * 0.5)],
+        "one Devour Magic heal, cut to half:\n{}",
+        played.log
+    );
+    assert!(
+        (d.gained - d.tenth * 0.5).abs() < 1e-3,
+        "the Felhunter gained {} health, half its heal {}",
+        d.gained,
+        d.tenth
+    );
+}
+
 /// The control: no slow on the Warlock, so nothing is devoured and the
 /// Felhunter's health does not move.
 #[test]
 fn with_nothing_to_devour_the_felhunter_is_not_healed() {
-    let played = devour(false, false);
+    let played = devour(false, None);
     let d = read(&played);
     assert_eq!(d.devours, 0, "no devour:\n{}", played.log);
     assert!(d.heals.is_empty(), "no heal:\n{}", played.log);
