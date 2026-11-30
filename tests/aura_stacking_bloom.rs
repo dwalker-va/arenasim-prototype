@@ -222,10 +222,11 @@ fn a_bloom_lands_when_the_aura_runs_out_scaled_by_its_stacks() {
     assert_eq!(gained, per_stack * 3.0 + final_tick);
     assert!(auras_named(&world, ally, "Lifebloom").is_empty());
     assert!(log_has(&world, "Lifebloom blooms on"));
+    // The Druid wears no aura of its own here, and is credited both (AS-521).
     assert_eq!(
         world.entity(druid).get::<Combatant>().unwrap().healing_done,
-        per_stack * 3.0,
-        "the bloom is credited to its caster"
+        per_stack * 3.0 + final_tick,
+        "the bloom and the final tick are credited to their caster"
     );
 }
 
@@ -634,6 +635,8 @@ fn each_druids_lifebloom_blooms_separately() {
     let a = ending(druid_a, 3, 100.0);
     let b = ending(druid_b, 1, 40.0);
     let (bloom_a, bloom_b) = (a.bloom_heal().unwrap(), b.bloom_heal().unwrap());
+    // Each one's final tick (the HoT cadence's last tick at expiry), per stack.
+    let (tick_a, tick_b) = (a.magnitude * 3.0, b.magnitude);
     world
         .entity_mut(ally)
         .insert(ActiveAuras { auras: vec![a, b] });
@@ -650,15 +653,17 @@ fn each_druids_lifebloom_blooms_separately() {
         .count();
     assert_eq!(blooms, 2, "each Druid's stack blooms on its own");
     let healing = |e: Entity| world.entity(e).get::<Combatant>().unwrap().healing_done;
+    // Neither Druid wears an aura of its own, and each is credited its bloom
+    // and its final tick (AS-521).
     assert_eq!(
         healing(druid_a),
-        bloom_a,
-        "A's bloom: its 3 stacks, its spell power"
+        bloom_a + tick_a,
+        "A's bloom and final tick: its 3 stacks, its spell power"
     );
     assert_eq!(
         healing(druid_b),
-        bloom_b,
-        "B's bloom: its 1 stack, its spell power"
+        bloom_b + tick_b,
+        "B's bloom and final tick: its 1 stack, its spell power"
     );
 }
 
