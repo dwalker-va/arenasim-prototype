@@ -15,9 +15,9 @@ use super::spell_bolts::star_flash_texture;
 use crate::states::play_match::components::*;
 
 // ==============================================================================
-// Paladin talent one-shots — Divine Favor, Aura Mastery, Blessing of Sacrifice,
-// Retribution Aura, Infusion of Light and The Art of War (AS-374), and Sacred
-// Shield's cast (AS-375)
+// Paladin talent one-shots — Aura Mastery, Blessing of Sacrifice, Retribution
+// Aura, Infusion of Light and The Art of War (AS-374), and Sacred Shield's
+// cast (AS-375)
 // ==============================================================================
 //
 // From the client data joined in
@@ -25,9 +25,6 @@ use crate::states::play_match::components::*;
 // 3.4.5 for the Wrath-form spells): the client draws each of these as a
 // ONE-SHOT and nothing standing, and the buff icon carries each buff after.
 //
-// - **Divine Favor** (§1): Moonfire's arcane hands (`magic_cast_hand.m2`,
-//   `heal_cast.rs`), then `innerfocus_impact_chest.m2` at the chest, 0.4 s —
-//   Priest Inner Focus's model, so blue, violet and red.
 // - **Aura Mastery** (§2): the instant Holy hand flash, then
 //   `holyward_impact_chest.m2` on the Paladin ONLY, 3.0 s: a 4.4 yd
 //   camera-facing gold glow, gold ripples, a star burst, amber glows and a
@@ -47,6 +44,10 @@ use crate::states::play_match::components::*;
 // - **The Art of War** (§12): `the_art_of_war_impact.m2` at the chest on the
 //   proc, 2.0 s: a small gold disc and a ring of gold sparks opening out.
 // - **Light's Grace** (§10) has no client visual at any build: icon only.
+// - **Divine Favor** (§1) draws Priest Inner Focus's model,
+//   `innerfocus_impact_chest.m2`, and plays it through that model's one
+//   implementation (`innerfocus_impact.rs`, AS-506). Its emitter layers are
+//   this module's [`OneShotLayer`]s, emitted by [`emit_oneshot_layers`].
 // - **Sacred Shield** (§5, AS-375): the instant Holy hand flash and
 //   `holy_precast_high_base.m2`, a brief gold glyph disc at the Paladin's
 //   feet; then `blessed_mending_impact.m2` on the ally, 1.97 s: a flat 1.6 yd
@@ -121,14 +122,6 @@ pub const CLIENT_KNOBS: OneShotKnobs = OneShotKnobs {
     opacity: 1.0,
 };
 
-// Divine Favor (visual 7424): kit 425 magic_cast_hand.m2 @Hands on cast; kit
-// 3772 innerfocus_impact_chest.m2 @Chest on the Paladin.
-pub const DIVINE_FAVOR_CAST_HANDS: bool = true;
-pub const DIVINE_FAVOR_FLARE: bool = true;
-pub const DIVINE_FAVOR_STREAKS: bool = true;
-pub const DIVINE_FAVOR_POINTS: bool = true;
-pub const DIVINE_FAVOR_KNOBS: OneShotKnobs = CLIENT_KNOBS;
-
 // Aura Mastery (Wrath visual 13619): kit 191 holy_precast_high_hand.m2
 // @Hands; kit 489 holyward_impact_chest.m2 @Chest, 3.0 s, on the Paladin only.
 pub const AURA_MASTERY_HANDS: bool = true;
@@ -190,7 +183,6 @@ pub const ONESHOT_CHEST: f32 = 1.45;
 
 /// Each one-shot's sequence, seconds: the rig lives this long (its particles
 /// finish their own lives after it).
-pub const DIVINE_FAVOR_SECS: f32 = 0.4;
 pub const AURA_MASTERY_SECS: f32 = 3.0;
 pub const SACRIFICE_SECS: f32 = 1.9;
 pub const RETRIBUTION_AURA_SECS: f32 = 1.434;
@@ -331,94 +323,6 @@ pub(super) const fn mid_of(a: f32, b: f32, t: f32) -> f32 {
 }
 
 const WHITE: [u8; 3] = [255, 255, 255];
-
-// ── Divine Favor: innerfocus_impact_chest.m2 ─────────────────────────────────
-
-/// The flare's 60 ms window (`flare` 100/s from 40 to 100 ms, ramped over a
-/// millisecond at each end as the bench keys it): about six flares.
-const DIVINE_FAVOR_FLARE_TRACK: &[(f32, f32)] = &[
-    (0.0, 0.0),
-    (0.040, 0.0),
-    (0.041, 100.0),
-    (0.100, 100.0),
-    (0.101, 0.0),
-];
-
-static DIVINE_FAVOR_LAYERS: [OneShotLayer; 3] = [
-    // `flare`: blue -> yellow -> red stars bursting out at 2.2 yd/s.
-    at_knobs(
-        OneShotLayer {
-            on: DIVINE_FAVOR_FLARE,
-            emitter: emitter(
-                "innerfocus_impact_chest/flare",
-                EmitterSprite::Flare,
-                0.0,
-                ClientEmitter::tracked(DIVINE_FAVOR_FLARE_TRACK),
-                Some(DIVINE_FAVOR_FLARE_TRACK),
-                1.0,
-                2.22,
-                Some((0.28, 0.28)),
-                [[64, 121, 251], [255, 255, 0], [220, 0, 0]],
-                [1.0, 1.0, 0.0],
-                [0.25, mid_of(0.25, 0.12, 0.5), 0.12],
-                0.5,
-            ),
-            height: ONESHOT_CHEST,
-            launch: OneShotLaunch::Sphere,
-            drag: 0.0,
-        },
-        DIVINE_FAVOR_KNOBS,
-    ),
-    // `gradient64flipa`: violet -> red -> sky streaks at 3.3 yd/s.
-    at_knobs(
-        OneShotLayer {
-            on: DIVINE_FAVOR_STREAKS,
-            emitter: emitter(
-                "innerfocus_impact_chest/violet streaks",
-                EmitterSprite::Streak,
-                60.0,
-                Some((0.0, 0.4)),
-                None,
-                0.8,
-                3.33,
-                None,
-                [[88, 0, 248], [255, 0, 0], [98, 181, 239]],
-                [0.0, 1.0, 0.0],
-                [0.15, mid_of(0.15, 0.08, 0.5), 0.08],
-                0.5,
-            ),
-            height: ONESHOT_CHEST,
-            launch: OneShotLaunch::Sphere,
-            drag: 0.0,
-        },
-        DIVINE_FAVOR_KNOBS,
-    ),
-    // Four `flare` points, 70/s each, on a 0.36 yd box: deep blue -> cyan ->
-    // lavender.
-    at_knobs(
-        OneShotLayer {
-            on: DIVINE_FAVOR_POINTS,
-            emitter: emitter(
-                "innerfocus_impact_chest/blue points",
-                EmitterSprite::Glow,
-                280.0,
-                Some((0.0, 0.4)),
-                None,
-                0.8,
-                0.56,
-                Some((0.72, 0.72)),
-                [[16, 29, 126], [44, 155, 225], [185, 172, 223]],
-                [1.0, 1.0, 0.0],
-                [0.12, mid_of(0.12, 0.05, 0.5), 0.05],
-                0.5,
-            ),
-            height: ONESHOT_CHEST,
-            launch: OneShotLaunch::Sphere,
-            drag: 0.0,
-        },
-        DIVINE_FAVOR_KNOBS,
-    ),
-];
 
 // ── Aura Mastery: holyward_impact_chest.m2 ───────────────────────────────────
 
@@ -814,7 +718,6 @@ static SACRED_SHIELD_LAYERS: [OneShotLayer; 1] = [at_knobs(
 /// drawn pieces).
 pub fn oneshot_layers(kind: PaladinOneShotKind) -> &'static [OneShotLayer] {
     match kind {
-        PaladinOneShotKind::DivineFavor => &DIVINE_FAVOR_LAYERS,
         PaladinOneShotKind::AuraMastery => &AURA_MASTERY_LAYERS,
         PaladinOneShotKind::SacrificeAlly => &SACRIFICE_ALLY_LAYERS,
         PaladinOneShotKind::SacrificePaladin => &SACRIFICE_PALADIN_LAYERS,
@@ -830,7 +733,6 @@ pub fn oneshot_layers(kind: PaladinOneShotKind) -> &'static [OneShotLayer] {
 /// A one-shot's knobs.
 pub fn oneshot_knobs(kind: PaladinOneShotKind) -> OneShotKnobs {
     match kind {
-        PaladinOneShotKind::DivineFavor => DIVINE_FAVOR_KNOBS,
         PaladinOneShotKind::AuraMastery => AURA_MASTERY_KNOBS,
         PaladinOneShotKind::SacrificeAlly | PaladinOneShotKind::SacrificePaladin => SACRIFICE_KNOBS,
         PaladinOneShotKind::Retribution => RETRIBUTION_AURA_KNOBS,
@@ -846,7 +748,6 @@ pub fn oneshot_knobs(kind: PaladinOneShotKind) -> OneShotKnobs {
 /// How long a one-shot's rig lives, at its knobs.
 pub fn oneshot_secs(kind: PaladinOneShotKind) -> f32 {
     let secs = match kind {
-        PaladinOneShotKind::DivineFavor => DIVINE_FAVOR_SECS,
         PaladinOneShotKind::AuraMastery => AURA_MASTERY_SECS,
         PaladinOneShotKind::SacrificeAlly | PaladinOneShotKind::SacrificePaladin => SACRIFICE_SECS,
         PaladinOneShotKind::Retribution => RETRIBUTION_AURA_SECS,
@@ -862,9 +763,6 @@ pub fn oneshot_secs(kind: PaladinOneShotKind) -> f32 {
 /// What the lands-silently audit names as each one-shot's visual.
 pub fn oneshot_visual(kind: PaladinOneShotKind) -> &'static str {
     match kind {
-        PaladinOneShotKind::DivineFavor => {
-            "arcane hands + innerfocus burst at the chest (paladin_oneshots.rs)"
-        }
         PaladinOneShotKind::AuraMastery => {
             "Holy hand flash + holyward ward on the Paladin (paladin_oneshots.rs)"
         }
@@ -907,10 +805,6 @@ pub fn oneshot_plan(
     };
     let own = caster == Some(bearer);
     match kind {
-        PaladinOneShotKind::DivineFavor => (
-            vec![(bearer, kind)],
-            DIVINE_FAVOR_CAST_HANDS.then_some(bearer),
-        ),
         PaladinOneShotKind::AuraMastery if own => {
             (vec![(bearer, kind)], AURA_MASTERY_HANDS.then_some(bearer))
         }
@@ -1153,7 +1047,6 @@ pub fn oneshot_pieces(kind: PaladinOneShotKind) -> Vec<OneShotPieceRole> {
     use OneShotPieceRole as R;
     let mut pieces = Vec::new();
     match kind {
-        PaladinOneShotKind::DivineFavor => {}
         PaladinOneShotKind::AuraMastery => {
             if AURA_MASTERY_GLOW_QUAD {
                 pieces.push(R::WardGlow);
@@ -1558,7 +1451,7 @@ impl OneShotAssets {
 }
 
 /// How much smaller a pet's body is.
-fn stature(is_pet: bool) -> f32 {
+pub(super) fn stature(is_pet: bool) -> f32 {
     if is_pet {
         IMPACT_PET_STATURE
     } else {
@@ -1696,63 +1589,24 @@ pub fn update_paladin_oneshots(
         let s = stature(rig.is_pet);
 
         // The particles: world-space, born at the unit as it stands now.
-        let knobs = oneshot_knobs(rig.kind);
         let assets = emitters.get_or_insert_with(|| EmitterAssets::build(&mut meshes, &mut images));
-        for (i, layer) in oneshot_layers(rig.kind).iter().enumerate() {
-            rig.carry[i] += layer.count_between(from, to, knobs);
-            if rig.carry[i] < 1.0 {
-                continue;
-            }
-            let e = &layer.emitter;
-            let palette = assets.palette(&mut materials, e);
-            let quad = assets.quad();
-            let anchor = body_point(layer.height, unit.translation, rig.is_pet);
-            while rig.carry[i] >= 1.0 {
-                rig.carry[i] -= 1.0;
-                let seed = entity
-                    .index()
-                    .wrapping_mul(0x9E37_79B9)
-                    .wrapping_add(rig.emitted.wrapping_mul(0x85EB_CA6B));
-                rig.emitted = rig.emitted.wrapping_add(1);
-                let (offset, velocity) = oneshot_launch(layer, to, seed);
-                let facing = match e.sprite {
-                    // A star lies at the random roll the bench gives it.
-                    EmitterSprite::Flare => ParticleFacing::Spin {
-                        mrad_per_sec: 0,
-                        start_mrad: (draw(seed, 8) * TAU * 1000.0) as i16,
-                    },
-                    EmitterSprite::Streak => ParticleFacing::Streak,
-                    _ => ParticleFacing::Camera,
-                };
-                let size = e.size.scaled(s);
-                let at = anchor + offset * s;
-                let mut particle = commands.spawn((
-                    ClientParticle {
-                        age: 0.0,
-                        life: e.life,
-                        velocity: velocity * s,
-                        gravity: 0.0,
-                        size,
-                        mid: e.mid,
-                        palette: palette.clone(),
-                        step: 0,
-                        facing,
-                        owned: false,
-                    },
-                    Mesh3d(quad.clone()),
-                    MeshMaterial3d(palette[0].clone()),
-                    Transform::from_translation(at).with_scale(size.birth_scale()),
-                    NotShadowCaster,
-                    PlayMatchEntity,
-                    BodyHeldParticle::born(rig.bearer, at, unit.translation),
-                ));
-                if layer.drag > 0.0 {
-                    particle.insert(ParticleDrag {
-                        per_sec: layer.drag,
-                    });
-                }
-            }
-        }
+        let rig = &mut *rig;
+        emit_oneshot_layers(
+            &mut commands,
+            &mut materials,
+            assets,
+            OneShotEmission {
+                rig: entity,
+                bearer: rig.bearer,
+                root: unit.translation,
+                is_pet: rig.is_pet,
+                window: (from, to),
+                knobs: oneshot_knobs(rig.kind),
+            },
+            oneshot_layers(rig.kind),
+            &mut rig.carry,
+            &mut rig.emitted,
+        );
 
         // The pieces: posed on the one-shot's own clock, at its knobs, in
         // the rig's frame; turned to the camera by the placement.
@@ -1772,6 +1626,100 @@ pub fn update_paladin_oneshots(
             if let Some(material) = materials.get_mut(&material.0) {
                 material.base_color = Color::srgb_u8(pose.rgb[0], pose.rgb[1], pose.rgb[2])
                     .with_alpha((pose.alpha * k.opacity).clamp(0.0, 1.0));
+            }
+        }
+    }
+}
+
+/// Where and when a one-shot rig emits this frame.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct OneShotEmission {
+    /// The rig: its entity seeds the scatter.
+    pub rig: Entity,
+    /// The unit it plays on.
+    pub bearer: Entity,
+    /// The unit's sim root this frame (the rendered body is placed after the
+    /// emitters run; see [`BodyHeldParticle`]).
+    pub root: Vec3,
+    pub is_pet: bool,
+    /// Seconds into the one-shot, `(from, to)`: this frame's span.
+    pub window: (f32, f32),
+    pub knobs: OneShotKnobs,
+}
+
+/// Emit every particle a one-shot's emitter layers owe over this frame's
+/// span: world-space client particles born at the unit as it stands
+/// (`layer.height` above its feet, a pet's at its stature), held in front of
+/// its drawn body by their first hold and after ([`BodyHeldParticle`]), aged
+/// and turned by `animate_client_particles` and `billboard_hunter_shots`.
+/// `carry` holds each layer's fractional debt (one slot per layer), and
+/// `emitted` counts the rig's particles, which seeds their scatter. The one
+/// emitter every one-shot rig runs: the Paladin one-shots' and the
+/// innerfocus impact's (`innerfocus_impact.rs`).
+pub(super) fn emit_oneshot_layers<'a>(
+    commands: &mut Commands,
+    materials: &mut Assets<StandardMaterial>,
+    assets: &mut EmitterAssets,
+    at: OneShotEmission,
+    layers: impl IntoIterator<Item = &'a OneShotLayer>,
+    carry: &mut [f32],
+    emitted: &mut u32,
+) {
+    let (from, to) = at.window;
+    let s = stature(at.is_pet);
+    for (i, layer) in layers.into_iter().enumerate() {
+        carry[i] += layer.count_between(from, to, at.knobs);
+        if carry[i] < 1.0 {
+            continue;
+        }
+        let e = &layer.emitter;
+        let palette = assets.palette(materials, e);
+        let quad = assets.quad();
+        let anchor = body_point(layer.height, at.root, at.is_pet);
+        while carry[i] >= 1.0 {
+            carry[i] -= 1.0;
+            let seed = at
+                .rig
+                .index()
+                .wrapping_mul(0x9E37_79B9)
+                .wrapping_add(emitted.wrapping_mul(0x85EB_CA6B));
+            *emitted = emitted.wrapping_add(1);
+            let (offset, velocity) = oneshot_launch(layer, to, seed);
+            let facing = match e.sprite {
+                // A star lies at the random roll the bench gives it.
+                EmitterSprite::Flare => ParticleFacing::Spin {
+                    mrad_per_sec: 0,
+                    start_mrad: (draw(seed, 8) * TAU * 1000.0) as i16,
+                },
+                EmitterSprite::Streak => ParticleFacing::Streak,
+                _ => ParticleFacing::Camera,
+            };
+            let size = e.size.scaled(s);
+            let point = anchor + offset * s;
+            let mut particle = commands.spawn((
+                ClientParticle {
+                    age: 0.0,
+                    life: e.life,
+                    velocity: velocity * s,
+                    gravity: 0.0,
+                    size,
+                    mid: e.mid,
+                    palette: palette.clone(),
+                    step: 0,
+                    facing,
+                    owned: false,
+                },
+                Mesh3d(quad.clone()),
+                MeshMaterial3d(palette[0].clone()),
+                Transform::from_translation(point).with_scale(size.birth_scale()),
+                NotShadowCaster,
+                PlayMatchEntity,
+                BodyHeldParticle::born(at.bearer, point, at.root),
+            ));
+            if layer.drag > 0.0 {
+                particle.insert(ParticleDrag {
+                    per_sec: layer.drag,
+                });
             }
         }
     }
@@ -1819,6 +1767,7 @@ pub fn place_paladin_oneshots(
 
 #[cfg(test)]
 mod tests {
+    use super::super::innerfocus_impact::DIVINE_FAVOR_LAYERS;
     use super::*;
 
     /// One emitter as the signed-off bench carries it.
@@ -1894,6 +1843,9 @@ mod tests {
         }
     }
 
+    /// Divine Favor's look of `innerfocus_impact_chest.m2` (its emitter
+    /// layers live with the model, `innerfocus_impact.rs`; they are this
+    /// module's emitter records, so they are pinned with the rest here).
     #[test]
     fn divine_favor_is_the_benchs_innerfocus_burst() {
         check(
@@ -2529,9 +2481,11 @@ mod tests {
         let plan = |k, bearer, caster| oneshot_plan(k, bearer, caster);
         use AuraLandingKind as L;
         use PaladinOneShotKind as P;
+        // Divine Favor plays the innerfocus impact (`innerfocus_impact.rs`),
+        // not a Paladin one-shot.
         assert_eq!(
             plan(L::DivineFavorBurst, paladin, Some(paladin)),
-            (vec![(paladin, P::DivineFavor)], Some(paladin))
+            (vec![], None)
         );
         // Aura Mastery and Retribution Aura: the Paladin's own landing only.
         assert_eq!(

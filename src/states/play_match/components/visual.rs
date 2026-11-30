@@ -1308,7 +1308,10 @@ pub enum AuraLandingKind {
     ShadowWordPainHit,
     /// Divine Favor: `innerfocus_impact_chest.m2` (kit 3772), a 0.4 s blue,
     /// violet and red burst at the Paladin's chest, after the arcane hand
-    /// flash (`magic_cast_hand.m2`). The primed heal draws nothing else.
+    /// flash (`magic_cast_hand.m2`) — the model Inner Focus draws, played by
+    /// its one implementation at the Paladin bench's look
+    /// (`rendering/effects/innerfocus_impact.rs`, AS-506). The primed heal
+    /// draws nothing else.
     DivineFavorBurst,
     /// Aura Mastery: `holyward_impact_chest.m2` (kit 489), a 3 s gold ward on
     /// the Paladin ONLY, after the Holy hand flash. The client draws nothing
@@ -1362,7 +1365,9 @@ pub enum AuraLandingKind {
     VampiricEmbraceImplosion,
     /// Inner Focus: `innerfocus_impact_chest.m2` (kit 3772), four blue comets
     /// converging on the Priest's chest in 0.4 s and a small spark pop, after
-    /// the arcane hand flash (`magic_cast_hand.m2`). The primed spell's state
+    /// the arcane hand flash (`magic_cast_hand.m2`), played by the model's one
+    /// implementation at the Priest bench's look
+    /// (`rendering/effects/innerfocus_impact.rs`). The primed spell's state
     /// is the palm glow, drawn while the buff waits
     /// (`rendering/effects/inner_focus.rs`, AS-352).
     InnerFocusFlash,
@@ -1518,7 +1523,6 @@ pub struct AuraLanding {
 /// (`rendering/effects/paladin_oneshots.rs`, AS-374).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PaladinOneShotKind {
-    DivineFavor,
     AuraMastery,
     /// Blessing of Sacrifice's shell at the ally's feet (the aura's bearer).
     SacrificeAlly,
@@ -1539,8 +1543,7 @@ pub enum PaladinOneShotKind {
 
 impl PaladinOneShotKind {
     /// Every one-shot, in declaration order.
-    pub const ALL: [PaladinOneShotKind; 10] = [
-        PaladinOneShotKind::DivineFavor,
+    pub const ALL: [PaladinOneShotKind; 9] = [
         PaladinOneShotKind::AuraMastery,
         PaladinOneShotKind::SacrificeAlly,
         PaladinOneShotKind::SacrificePaladin,
@@ -1558,7 +1561,6 @@ impl PaladinOneShotKind {
     /// its caster's feet.)
     pub fn for_landing(kind: AuraLandingKind) -> Option<Self> {
         match kind {
-            AuraLandingKind::DivineFavorBurst => Some(PaladinOneShotKind::DivineFavor),
             AuraLandingKind::AuraMasteryWard => Some(PaladinOneShotKind::AuraMastery),
             AuraLandingKind::SacrificeShell => Some(PaladinOneShotKind::SacrificeAlly),
             AuraLandingKind::RetributionDisc => Some(PaladinOneShotKind::Retribution),
@@ -1574,6 +1576,9 @@ impl PaladinOneShotKind {
             | AuraLandingKind::SacrificeTriad
             | AuraLandingKind::VampiricEmbraceImplosion
             | AuraLandingKind::AftermathFireHit
+            // Divine Favor and Inner Focus play one model through its one
+            // implementation (`innerfocus_impact.rs`).
+            | AuraLandingKind::DivineFavorBurst
             | AuraLandingKind::InnerFocusFlash
             | AuraLandingKind::BlessedRecoveryRings => None,
         }

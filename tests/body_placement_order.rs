@@ -37,7 +37,7 @@ use arenasim::states::{GameState, StatesPlugin};
 
 /// Every `BodyPlacement` system, by name. Adding one, or taking one out, is an
 /// edit here: membership is a judgement the schedule cannot make for itself.
-const PLACEMENTS: [&str; 33] = [
+const PLACEMENTS: [&str; 34] = [
     "place_shield_cards",
     "place_vengeance_hands",
     "place_shadow_hands",
@@ -67,6 +67,7 @@ const PLACEMENTS: [&str; 33] = [
     "hold_body_particles",
     "place_paladin_oneshots",
     "place_repentance_swirls",
+    "place_innerfocus_impacts",
     "place_dot_apply_bursts",
     "place_corruption_shrouds",
     "place_curse_apparitions",
@@ -362,7 +363,7 @@ fn no_hold_runs_in_update() {
 /// effect's probe harness restates in its own chain, so only this sees it
 /// dropped. `Update` systems all run before `PostUpdate`'s, so an ordering
 /// between the two schedules is the schedule's and is not listed.
-const ORDERINGS: [(&str, &str, &str); 41] = [
+const ORDERINGS: [(&str, &str, &str); 43] = [
     (
         "spawn_trinket_oneshots",
         "update_trinket_oneshots",
@@ -529,14 +530,24 @@ const ORDERINGS: [(&str, &str, &str); 41] = [
         "a palm yields to this frame's cast hands, so no frame shows both",
     ),
     (
-        "spawn_inner_focus_flashes",
-        "update_inner_focus_flashes",
-        "a flash animates the frame it lands",
+        "spawn_innerfocus_impacts",
+        "update_innerfocus_impacts",
+        "an impact animates and emits the frame it lands",
     ),
     (
-        "update_inner_focus_flashes",
+        "update_innerfocus_impacts",
         "update_inner_focus_palms",
         "the chain the probes play",
+    ),
+    (
+        "unhold_body_particles",
+        "update_innerfocus_impacts",
+        "a new impact particle is not unheld from a stale point",
+    ),
+    (
+        "update_innerfocus_impacts",
+        "animate_client_particles",
+        "an impact's particles are born before they age",
     ),
     (
         "spawn_blessed_recovery_bursts",

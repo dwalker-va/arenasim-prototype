@@ -145,6 +145,7 @@ use arenasim::states::play_match::DIVINE_SHIELD_AURA_NAME;
 use arenasim::states::play_match::HOLY_NOVA_STAR_FALL;
 use arenasim::states::play_match::ICE_BARRIER_AURA_NAME;
 use arenasim::states::play_match::PW_SHIELD_AURA_NAME;
+use arenasim::states::play_match::{innerfocus_impact_visual, InnerFocusImpactKind};
 
 use arenasim::CharacterClass;
 use AbilityType::*;
@@ -1107,15 +1108,12 @@ fn status_visual(a: AbilityType, c: &AbilityConfig) -> Option<&'static str> {
             {
                 Some("Mark of the Wild glyph on landing (druid_heals.rs)")
             }
-            // Inner Focus (AS-352): its landing flashes the arcane hands and
-            // the comets; the palms glow while the buff waits.
-            _ if AuraLandingKind::for_aura(t, &c.name) == Some(AuraLandingKind::InnerFocusFlash)
-                && AuraLandingKind::InnerFocusFlash.cast_ability() == Some(a) =>
-            {
-                Some(
-                    "arcane hand flash + comets converging on the chest, then the palm glow \
-                     until spent (inner_focus.rs)",
-                )
+            // Inner Focus (AS-352) and Divine Favor: each landing flashes the
+            // arcane hands and plays `innerfocus_impact_chest.m2` through its
+            // one implementation (AS-506), at its own bench's look; Inner
+            // Focus's palms glow while the buff waits.
+            _ if innerfocus_impact(t, &c.name).is_some_and(|(_, cast)| cast == Some(a)) => {
+                innerfocus_impact(t, &c.name).map(|(kind, _)| innerfocus_impact_visual(kind))
             }
             _ if AuraLandingKind::for_aura(t, &c.name) == Some(AuraLandingKind::AmplifyFlash) => {
                 Some("empowered ground flash on cast (empowered_flash.rs)")
@@ -1143,6 +1141,16 @@ fn status_visual(a: AbilityType, c: &AbilityConfig) -> Option<&'static str> {
         visual = Some(this?);
     }
     visual
+}
+
+/// The innerfocus impact an aura's landing plays, routed by its name, and the
+/// ability whose hands its landing flashes.
+fn innerfocus_impact(
+    t: AuraType,
+    name: &str,
+) -> Option<(InnerFocusImpactKind, Option<AbilityType>)> {
+    let landing = AuraLandingKind::for_aura(t, name)?;
+    InnerFocusImpactKind::for_landing(landing).map(|kind| (kind, landing.cast_ability()))
 }
 
 /// The Paladin talent one-shot an aura's landing plays, routed by its name.

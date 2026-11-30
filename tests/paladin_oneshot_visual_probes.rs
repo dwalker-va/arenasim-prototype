@@ -1,7 +1,8 @@
 //! Probes for the Paladin talent one-shots
-//! (`rendering/effects/paladin_oneshots.rs`, AS-374): Divine Favor, Aura
-//! Mastery, Blessing of Sacrifice, Retribution Aura, Infusion of Light and
-//! The Art of War, and the instant hand flash they share.
+//! (`rendering/effects/paladin_oneshots.rs`, AS-374): Aura Mastery, Blessing
+//! of Sacrifice, Retribution Aura, Infusion of Light and The Art of War, and
+//! the instant hand flash they share. (Divine Favor's burst is Inner Focus's
+//! model, played by its one implementation: `tests/innerfocus_impact_probes.rs`.)
 //!
 //! These drive the graphical chain off the sim's `AuraLanding` markers, as
 //! `apply_pending_auras` spawns them, and assert WORLD geometry through
@@ -40,10 +41,10 @@ use arenasim::states::play_match::components::{
 use arenasim::states::play_match::components::{Pet, PetType};
 use arenasim::states::play_match::{
     animate_client_particles, billboard_hunter_shots, consume_cast_ending_signals,
-    hold_body_particles, holy_instant_flash_alpha, oneshot_pieces, oneshot_secs,
-    place_paladin_oneshots, spawn_instant_cast_hands, spawn_paladin_oneshots,
-    unhold_body_particles, update_heal_cast_glows, update_paladin_oneshots, BodyHeldParticle,
-    AURA_MASTERY_SECS, HOLY_INSTANT_FLASH_SECS, RETRIBUTION_AURA_SECS,
+    hold_body_particles, holy_instant_flash_alpha, oneshot_pieces, place_paladin_oneshots,
+    spawn_instant_cast_hands, spawn_paladin_oneshots, unhold_body_particles,
+    update_heal_cast_glows, update_paladin_oneshots, BodyHeldParticle, AURA_MASTERY_SECS,
+    HOLY_INSTANT_FLASH_SECS, RETRIBUTION_AURA_SECS,
 };
 use arenasim::states::play_match::{
     blob_texture, heal_cast_glow_color, heal_cast_wisp_color, oneshot_glow_texture,
@@ -352,50 +353,26 @@ fn each_talent_aura_routes_to_its_landing_and_owns_its_application() {
     ));
 }
 
-/// The landing is consumed; another renderer's is not.
+/// The landing is consumed; another renderer's is not — the Druid's, and
+/// Divine Favor's, which the innerfocus impact plays.
 #[test]
 fn only_the_paladin_landings_are_consumed() {
     let mut h = Harness::new();
     let paladin = h.unit(CharacterClass::Paladin, Vec3::new(0.0, 1.0, 0.0));
     h.land(paladin, AuraLandingKind::RejuvenationSwirl, None);
+    h.land(paladin, AuraLandingKind::DivineFavorBurst, Some(paladin));
     h.land(paladin, AuraLandingKind::ArtOfWarRing, Some(paladin));
     h.tick(1);
     assert_eq!(
         h.markers(),
-        1,
-        "the Druid's marker is left for its renderer"
+        2,
+        "the Druid's and Divine Favor's markers are left for their renderers"
     );
     assert_eq!(h.rigs().len(), 1);
-}
-
-// ── Divine Favor ────────────────────────────────────────────────────────────
-
-/// Divine Favor: the arcane hands and the innerfocus burst at the chest,
-/// over in 0.4 s.
-#[test]
-fn divine_favor_bursts_at_the_chest_after_the_arcane_hands() {
-    let mut h = Harness::new();
-    let at = Vec3::new(3.0, 1.0, -2.0);
-    let paladin = h.unit(CharacterClass::Paladin, at);
-    h.land(paladin, AuraLandingKind::DivineFavorBurst, Some(paladin));
-    h.tick(4);
-    assert_eq!(
-        h.rigs()
-            .iter()
-            .map(|(k, b, _)| (*k, *b))
-            .collect::<Vec<_>>(),
-        vec![(PaladinOneShotKind::DivineFavor, paladin)]
+    assert!(
+        h.hands().is_empty(),
+        "nor are Divine Favor's hands flashed here"
     );
-    assert_eq!(h.hands(), vec![(HealCastKind::Arcane, paladin); 2]);
-    let particles = h.particles();
-    assert!(particles.len() >= 10, "{} particles", particles.len());
-    // Born at the chest (1.45 yd up), within the burst's reach.
-    for (p, _) in &particles {
-        assert!((p.xz() - at.xz()).length() < 0.8, "{p}");
-        assert!((p.y - 1.45).abs() < 0.8, "{p}");
-    }
-    h.tick_secs(oneshot_secs(PaladinOneShotKind::DivineFavor) + 0.05);
-    assert!(h.rigs().is_empty(), "the burst retires");
 }
 
 // ── Aura Mastery ────────────────────────────────────────────────────────────
@@ -515,7 +492,9 @@ fn a_landed_marker_does_not_flash_the_hands_twice() {
         h.tick(2);
         assert!(h.hands().is_empty(), "{ability:?} flashes off its landing");
     }
-    h.land(paladin, AuraLandingKind::DivineFavorBurst, Some(paladin));
+    // (Divine Favor's landing flashes its hands in the innerfocus impact's
+    // spawn: `tests/innerfocus_impact_probes.rs`.)
+    h.land(paladin, AuraLandingKind::AuraMasteryWard, Some(paladin));
     h.tick(2);
     assert_eq!(h.hands().len(), 2, "once, off the landing");
 }
@@ -924,8 +903,7 @@ fn the_instant_holy_flash_wears_the_holy_colours() {
 /// Every Paladin landing, each played on the unit itself as its own caster
 /// (so Sacred Shield plays both its ends on it); Blessing of Sacrifice's
 /// Paladin end is landed apart, from the unit onto a teammate.
-const LANDINGS: [AuraLandingKind; 8] = [
-    AuraLandingKind::DivineFavorBurst,
+const LANDINGS: [AuraLandingKind; 7] = [
     AuraLandingKind::AuraMasteryWard,
     AuraLandingKind::SacrificeShell,
     AuraLandingKind::RetributionDisc,
@@ -1176,13 +1154,7 @@ fn every_oneshot_particle_is_held_on_the_unit_it_was_emitted_on() {
     // (landing, its target is the teammate, the kinds it plays on the unit,
     // the kinds it plays on the teammate) — the one-shots that emit.
     use PaladinOneShotKind as K;
-    let runs: [(AuraLandingKind, bool, &[K], &[K]); 7] = [
-        (
-            AuraLandingKind::DivineFavorBurst,
-            false,
-            &[K::DivineFavor],
-            &[],
-        ),
+    let runs: [(AuraLandingKind, bool, &[K], &[K]); 6] = [
         (
             AuraLandingKind::AuraMasteryWard,
             false,
@@ -1277,7 +1249,6 @@ fn every_oneshot_particle_is_held_on_the_unit_it_was_emitted_on() {
         }
     }
     let every: BTreeSet<String> = [
-        K::DivineFavor,
         K::AuraMastery,
         K::SacrificeAlly,
         K::SacrificePaladin,

@@ -1,6 +1,8 @@
 //! Probes for Inner Focus's and Blessed Recovery's visuals (AS-352):
-//! `rendering/effects/inner_focus.rs` — the arcane hand flash and four blue
-//! comets converging on the Priest's chest as the buff lands, then the
+//! `rendering/effects/inner_focus.rs` and `innerfocus_impact.rs` — the arcane
+//! hand flash and four blue comets converging on the Priest's chest as the
+//! buff lands (Inner Focus's look of the model it shares with Divine Favor,
+//! whose shared probes are `tests/innerfocus_impact_probes.rs`), then the
 //! violet-cyan glow on both palms until a cast spends it — and
 //! `rendering/effects/blessed_recovery.rs` — Renew's amber rings at the chest,
 //! once per proc.
@@ -54,12 +56,12 @@ use arenasim::states::play_match::talents::{TalentDefinitions, TalentEffect, Tal
 use arenasim::states::play_match::{
     cleanup_heal_cast_glows, cleanup_play_match, consume_cast_ending_signals,
     consume_heal_cast_endings, flash_piece_pose, palm_piece_pose, place_blessed_recovery_bursts,
-    place_inner_focus, spawn_blessed_recovery_bursts, spawn_heal_cast_glows,
-    spawn_inner_focus_flashes, spawn_instant_cast_hands, update_blessed_recovery_bursts,
-    update_heal_cast_glows, update_inner_focus_flashes, update_inner_focus_palms,
-    BlessedRecoveryBurst, BlessedRecoveryParticle, FlashPiece, InnerFocusFlash,
-    InnerFocusFlashPiece, InnerFocusPalm, InnerFocusPalmPiece, InnerFocusPalms, PalmPiece,
-    RecoveryLayer,
+    place_inner_focus, place_innerfocus_impacts, spawn_blessed_recovery_bursts,
+    spawn_heal_cast_glows, spawn_innerfocus_impacts, spawn_instant_cast_hands,
+    update_blessed_recovery_bursts, update_heal_cast_glows, update_inner_focus_palms,
+    update_innerfocus_impacts, BlessedRecoveryBurst, BlessedRecoveryParticle, FlashPiece,
+    InnerFocusImpact, InnerFocusImpactPiece, InnerFocusPalm, InnerFocusPalmPiece, InnerFocusPalms,
+    PalmPiece, RecoveryLayer, INNER_FOCUS_LOOK,
 };
 use arenasim::CharacterClass;
 
@@ -291,8 +293,8 @@ impl Harness {
             Update,
             (
                 (
-                    spawn_inner_focus_flashes,
-                    update_inner_focus_flashes,
+                    spawn_innerfocus_impacts,
+                    update_innerfocus_impacts,
                     update_inner_focus_palms,
                 )
                     .chain()
@@ -307,7 +309,11 @@ impl Harness {
         );
         app.add_systems(
             PostUpdate,
-            (place_inner_focus, place_blessed_recovery_bursts)
+            (
+                place_inner_focus,
+                place_innerfocus_impacts,
+                place_blessed_recovery_bursts,
+            )
                 .before(TransformSystem::TransformPropagate),
         );
         // Warm the clock: Bevy's first update has a zero delta.
@@ -469,9 +475,9 @@ impl Harness {
     fn flashes(&mut self) -> Vec<(Entity, Entity, f32, Vec3, Visibility)> {
         let mut q = self
             .world()
-            .query::<(Entity, &InnerFocusFlash, &GlobalTransform, &Visibility)>();
+            .query::<(Entity, &InnerFocusImpact, &GlobalTransform, &Visibility)>();
         q.iter(self.app.world())
-            .map(|(e, f, g, v)| (e, f.priest, f.age, g.translation(), *v))
+            .map(|(e, f, g, v)| (e, f.bearer, f.age, g.translation(), *v))
             .collect()
     }
 
@@ -547,7 +553,7 @@ impl Harness {
     fn flash_pieces(&mut self) -> Vec<Drawn<FlashPiece>> {
         let mut q = self
             .world()
-            .query::<(Entity, &InnerFocusFlashPiece, &GlobalTransform)>();
+            .query::<(Entity, &InnerFocusImpactPiece, &GlobalTransform)>();
         let rows: Vec<_> = q
             .iter(self.app.world())
             .map(|(e, p, g)| (e, p.piece, *g))
@@ -1119,7 +1125,7 @@ fn the_palms_and_the_flash_live_and_die_with_the_priest() {
     h.tick(1);
     assert!(h.flashes().is_empty());
     assert!(h.palm_rigs().is_empty());
-    assert_eq!(h.count::<InnerFocusFlashPiece>(), 0);
+    assert_eq!(h.count::<InnerFocusImpactPiece>(), 0);
     assert_eq!(h.count::<InnerFocusPalmPiece>(), 0);
 
     // The match ends mid-flash.
@@ -1140,7 +1146,7 @@ fn the_palms_and_the_flash_live_and_die_with_the_priest() {
     h.world().run_system_cached(cleanup_play_match).unwrap();
     assert!(h.flashes().is_empty());
     assert!(h.palm_rigs().is_empty());
-    assert_eq!(h.count::<InnerFocusFlashPiece>(), 0);
+    assert_eq!(h.count::<InnerFocusImpactPiece>(), 0);
     assert_eq!(h.count::<InnerFocusPalmPiece>(), 0);
     assert_eq!(h.count::<InnerFocusPalm>(), 0);
 }
@@ -1526,7 +1532,14 @@ fn every_piece_turns_to_the_camera_and_holds_in_front_of_the_moving_body() {
                                 // pose (pinned against the bench, camera-free,
                                 // in the pop's own probe); the hold must keep
                                 // it on that point's ray, at that size.
-                                let pose = flash_piece_pose(d.piece, f.2, right, facing).unwrap();
+                                let pose = flash_piece_pose(
+                                    d.piece,
+                                    f.2,
+                                    right,
+                                    facing,
+                                    INNER_FOCUS_LOOK.knobs,
+                                )
+                                .unwrap();
                                 held += check(
                                     d.at,
                                     d.rotation,
