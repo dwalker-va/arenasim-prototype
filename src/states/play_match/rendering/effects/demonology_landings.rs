@@ -8,7 +8,7 @@ use bevy::render::mesh::{Indices, PrimitiveTopology};
 use bevy::render::render_asset::RenderAssetUsages;
 use bevy::render::view::NoFrustumCulling;
 
-use super::body_hold::{held_in, BodyHold, HoldDisjoint};
+use super::body_hold::{held_in, BodyHeldParticle, BodyHold, HoldDisjoint};
 use super::druid_heals::{body_point, keyed};
 use super::hunter_shots::{draw, ramp3, PALETTE_STEPS};
 use super::shield::disc_texture;
@@ -86,13 +86,14 @@ use crate::states::play_match::components::*;
 //   the same pixels the bench gives it, always drawn after the body. (The
 //   ribbons need none: each one's translation is the chest on the body's
 //   axis.) The particles keep their true positions on [`BodyHeldParticle`]
-//   and are held only for the draw.
+//   and are held only for the draw (`body_hold.rs`'s shared particle hold).
 //
 // Both rigs follow their Warlock's RENDERED body (the bench's `customDraw`
 // reads the body each frame; here the walk bob and the Cyclone lift carry
 // it), placed after every writer of it ([`place_demonology_landings`]);
-// their particles are world-space after birth, as the bench's
-// emitters are (no `follow`), and finish their own short lives. A Warlock's
+// their particles are born at that rendered body and are world-space after
+// birth, as the bench's emitters are (no `follow`), and finish their own
+// short lives. A Warlock's
 // death retires its rig at once; a polymorph does not (a landing plays out on
 // the sheep, as the empowered flash does).
 //
@@ -260,6 +261,7 @@ fn spawn_particle(
     velocity: Vec3,
     facing: ParticleFacing,
     body: Entity,
+    root: Vec3,
 ) {
     commands.spawn((
         ClientParticle {
@@ -279,7 +281,7 @@ fn spawn_particle(
         Transform::from_translation(at),
         NotShadowCaster,
         PlayMatchEntity,
-        BodyHeldParticle { body, at },
+        BodyHeldParticle::born(body, at, root),
     ));
 }
 
@@ -760,16 +762,6 @@ pub struct SoulLinkColumn {
     sparks: Arc<[Handle<StandardMaterial>]>,
 }
 
-/// A world-space spark or mote held in front of its Warlock's body for the
-/// draw: `at` is where it truly is, which `animate_client_particles` moves
-/// (`unhold_demonology_particles` puts it back before, and
-/// [`place_demonology_landings`] draws it held after).
-#[derive(Component)]
-pub struct BodyHeldParticle {
-    pub body: Entity,
-    pub at: Vec3,
-}
-
 /// One ring of a [`SoulLinkColumn`], `index` from the bottom; it owns its
 /// material, since its alpha is its own.
 #[derive(Component)]
@@ -1087,7 +1079,8 @@ pub fn animate_soul_link_columns(
             commands.entity(entity).despawn();
             continue;
         }
-        // Sparks are born at the sim feet: world-space after birth.
+        // Sparks are born at the feet (measured from the sim root, and moved
+        // onto the drawn body by their first hold): world-space after birth.
         let feet = body_point(0.0, at.translation, false);
         for child in children.iter() {
             let Ok((rune, mut part)) = runes.get_mut(child) else {
@@ -1123,6 +1116,7 @@ pub fn animate_soul_link_columns(
                 velocity,
                 soul_link_spark_facing(seed),
                 column.warlock,
+                at.translation,
             );
         }
     }
@@ -1154,7 +1148,8 @@ pub fn animate_sacrifice_triads(
             commands.entity(entity).despawn();
             continue;
         }
-        // Motes are born at the sim chest: world-space after birth.
+        // Motes are born at the chest (measured from the sim root, and moved
+        // onto the drawn body by their first hold): world-space after birth.
         let chest = body_point(DEMONIC_SACRIFICE_CHEST_ABOVE_FLOOR, at.translation, false);
         let scale = sacrifice_time_scale();
         let t = triad.age / scale;
@@ -1212,28 +1207,19 @@ pub fn animate_sacrifice_triads(
                     velocity,
                     ParticleFacing::Camera,
                     triad.warlock,
+                    at.translation,
                 );
             }
         }
     }
 }
 
-/// Before the particles age (graphical-only): put every held spark and mote
-/// back where it truly is, so `animate_client_particles` moves the true
-/// position and never the drawn one.
-pub fn unhold_demonology_particles(mut particles: Query<(&BodyHeldParticle, &mut Transform)>) {
-    for (held, mut transform) in particles.iter_mut() {
-        transform.translation = held.at;
-    }
-}
-
 /// `BodyPlacement` (PostUpdate), after the particles age: stand each Soul Link
 /// column on its Warlock's rendered feet and each Sacrifice triad on its
-/// rendered chest; hold every ring, orb, spark and mote in front of that
-/// rendered body (the shared body hold), its size scaled to keep its pixels;
-/// turn the orbs to the camera and rebuild the ribbons facing it. A spark's
-/// and mote's true position is recorded first, so the ager moves it and
-/// never the held one.
+/// rendered chest; hold every ring and orb in front of that rendered body
+/// (the shared body hold), its size scaled to keep its pixels; turn the orbs
+/// to the camera and rebuild the ribbons facing it. The sparks and motes are
+/// held by the shared [`hold_body_particles`](super::body_hold::hold_body_particles).
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub fn place_demonology_landings(
     hold: BodyHold,
@@ -1277,16 +1263,6 @@ pub fn place_demonology_landings(
         ),
     >,
     ribbons: Query<&SacrificeRibbon>,
-    mut particles: Query<
-        (&mut BodyHeldParticle, &mut Transform),
-        (
-            Without<SoulLinkColumn>,
-            Without<SacrificeTriad>,
-            Without<SoulLinkRune>,
-            Without<SacrificeOrb>,
-            HoldDisjoint,
-        ),
-    >,
 ) {
     let view = hold.view();
     for (column, mut transform, children) in columns.iter_mut() {
@@ -1332,15 +1308,6 @@ pub fn place_demonology_landings(
                 }
             }
         }
-    }
-    for (mut held_particle, mut transform) in particles.iter_mut() {
-        held_particle.at = transform.translation;
-        let Some(body) = hold.body(held_particle.body) else {
-            continue;
-        };
-        let (drawn, k) = held_in(view, held_particle.at, body.capsule());
-        transform.translation = drawn;
-        transform.scale *= k;
     }
 }
 

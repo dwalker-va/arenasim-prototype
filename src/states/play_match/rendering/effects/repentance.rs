@@ -2,8 +2,8 @@ use bevy::pbr::NotShadowCaster;
 use bevy::prelude::*;
 use std::f32::consts::TAU;
 
-use super::body_hold::COMBATANT_BODY_RADIUS;
-use super::druid_heals::{body_point, keyed_color, BODY_CENTRE_ABOVE_FLOOR};
+use super::body_hold::{held_whole, BodyHold, HoldDisjoint};
+use super::druid_heals::{body_point, keyed_color};
 use super::hunter_shots::{draw, particle_rotation, ClientEmitter, EmitterAssets, EmitterSprite};
 use super::paladin_oneshots::{
     at_knobs, emitter, mid_of, oneshot_launch, OneShotKnobs, OneShotLaunch, OneShotLayer,
@@ -54,16 +54,8 @@ use crate::states::play_match::components::*;
 // star would wash pale — and they are the cue that tells this swirl from
 // the hueless Stun whirl.
 //
-// Three departures from the bench, each for the match it plays in:
+// Two departures from the bench, each for the match it plays in:
 //
-// - **The impact stands in front of the body.** The bench draws without
-//   depth; here a camera-facing quad at the chest is inside the 0.5 yd body
-//   capsule, and every one of the impact's particles stays within 0.47 yd of
-//   the chest, so the body would hide almost all of it. Its particles are
-//   born [`REPENTANCE_IMPACT_CAMERA_LIFT`] toward the camera along the line
-//   of sight — which leaves every particle where the bench puts it on screen
-//   and only brings it in front of the body. (`moonfire.rs` and
-//   `warlock_dots.rs`'s UA glow solve the same problem the same way.)
 // - **The cast, the impact and the swirl start together, on the landing.**
 //   The bench staggers them (the hands at 100 ms, the impact at 400, the
 //   state at 500) for a reader to follow; in the match Repentance is an
@@ -75,6 +67,18 @@ use crate::states::play_match::components::*;
 //   crowd control, and this visual touches no body (no transform, no
 //   material), so it never contends with the Polymorph and Fear body
 //   treatments — the same ruling that leaves out the Stun pose.
+//
+// **On the drawn body, in front of it.** The bench draws its pieces over the
+// body; here a camera-facing quad at the chest is inside the 0.5 yd capsule,
+// every one of the impact's particles stays within 0.47 yd of the chest, and
+// the swirl's far stars and sparkles pass behind the head, so the
+// alpha-blended body (no depth write, sorted by translation) would paint
+// over them. The impact's particles are held on their own view rays
+// (`body_hold.rs`'s particle hold, as every Paladin one-shot's are), and the
+// swirl is drawn held whole ([`place_repentance_swirls`]): the same pixels
+// the bench gives each, always over the body. Both stand on the victim's
+// RENDERED body — the impact is born there, and the swirl rides its head
+// through the walk bob and a Cyclone's lift.
 //
 // **Lifetimes.** The impact is a landing: it plays its 0.93 s on the victim
 // whatever the incapacitate does. The swirl shows the incapacitate HOLDING:
@@ -178,29 +182,6 @@ pub(super) static REPENTANCE_IMPACT_LAYERS: [OneShotLayer; 2] = [
         REPENTANCE_KNOBS,
     ),
 ];
-
-/// The farthest the body capsule (radius [`COMBATANT_BODY_RADIUS`], its top
-/// hemisphere centred 1.75 yd up) reaches from the chest toward any camera
-/// above the chest: the top hemisphere's centre is 0.3 yd above the chest,
-/// so `0.3 × sin(elevation) + 0.5`, at most 0.8 straight down.
-pub const REPENTANCE_IMPACT_BODY_REACH: f32 =
-    (BODY_CENTRE_ABOVE_FLOOR + 0.75 - ONESHOT_CHEST) + COMBATANT_BODY_RADIUS;
-
-/// How far toward the camera the impact's particles are born: past the
-/// body's reach ([`REPENTANCE_IMPACT_BODY_REACH`], 0.8) by the farthest a
-/// particle strays from its birth point along the line of sight — the spawn
-/// box's half-diagonal plus its whole flight (the stars' 0.26 + 0.21) — so
-/// no particle of the impact passes behind the body at any camera pitch.
-pub const REPENTANCE_IMPACT_CAMERA_LIFT: f32 = 1.3;
-
-/// The farthest one impact layer's particle strays from its birth point:
-/// the spawn box's half-diagonal plus its flight over its life.
-pub fn impact_excursion(layer: &OneShotLayer) -> f32 {
-    let e = &layer.emitter;
-    let (w, h) = e.column.unwrap_or((0.0, 0.0));
-    let half_diagonal = Vec3::new(w, h, w).length() * 0.5;
-    half_diagonal + e.speed.abs() * e.life
-}
 
 // ── The swirl: shadowwordbefuddle_head.m2 ────────────────────────────────────
 
@@ -376,15 +357,17 @@ fn stature(is_pet: bool) -> f32 {
     }
 }
 
-// ── System ───────────────────────────────────────────────────────────────────
+// ── Systems ──────────────────────────────────────────────────────────────────
 
 /// The swirl (graphical-only): retire every swirl whose victim is gone, dead
 /// or no longer holds Repentance's incapacitate, sparkles and stars with it;
-/// for the rest follow the head, drop spent sparkles, emit what the two
-/// emitters owe, and turn and pose the stars; then raise a swirl over every
-/// living unit that holds the incapacitate and has none. A swirl despawned
-/// out from under a held incapacitate is raised again the next frame. Runs
-/// before `animate_client_particles`, which ages the sparkles.
+/// for the rest drop spent sparkles, emit what the two emitters owe, and
+/// pose and fade the stars in the swirl's frame; then raise a swirl over
+/// every living unit that holds the incapacitate and has none. A swirl
+/// despawned out from under a held incapacitate is raised again the next
+/// frame. Runs before `animate_client_particles`, which ages the sparkles;
+/// [`place_repentance_swirls`] stands it on the head and turns it to the
+/// camera.
 #[allow(clippy::too_many_arguments)]
 pub fn update_repentance_swirls(
     mut commands: Commands,
@@ -394,24 +377,16 @@ pub fn update_repentance_swirls(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut emitter_assets: Local<Option<EmitterAssets>>,
     mut star_texture: Local<Option<Handle<Image>>>,
-    mut swirls: Query<(
-        Entity,
-        &mut RepentanceSwirl,
-        &mut Transform,
-        Option<&Children>,
-    )>,
+    mut swirls: Query<(Entity, &mut RepentanceSwirl, Option<&Children>)>,
     mut stars: Query<
         (
             &RepentanceStar,
             &mut Transform,
             &MeshMaterial3d<StandardMaterial>,
         ),
-        (Without<RepentanceSwirl>, Without<ClientParticle>),
+        Without<ClientParticle>,
     >,
-    mut sparkles: Query<
-        (&ClientParticle, &mut Transform),
-        (Without<RepentanceSwirl>, Without<RepentanceStar>),
-    >,
+    sparkles: Query<&ClientParticle, Without<RepentanceStar>>,
     units: Query<
         (
             Entity,
@@ -420,36 +395,21 @@ pub fn update_repentance_swirls(
             Option<&ActiveAuras>,
             Option<&Pet>,
         ),
-        (
-            Without<RepentanceSwirl>,
-            Without<RepentanceStar>,
-            Without<ClientParticle>,
-        ),
-    >,
-    camera: Query<
-        &Transform,
-        (
-            With<Camera3d>,
-            Without<RepentanceSwirl>,
-            Without<RepentanceStar>,
-            Without<ClientParticle>,
-            Without<Combatant>,
-        ),
+        (Without<RepentanceStar>, Without<ClientParticle>),
     >,
 ) {
     let dt = time.delta_secs();
-    let cam = camera.iter().next().map(|c| c.rotation);
     let held = |owner: Entity| {
         units
             .get(owner)
             .ok()
             .filter(|(_, unit, ..)| unit.is_alive())
-            .and_then(|(_, _, at, auras, _)| repentance_remaining(auras).map(|left| (at, left)))
+            .and_then(|(_, _, _, auras, _)| repentance_remaining(auras))
     };
 
     let mut swirled: Vec<Entity> = Vec::new();
-    for (entity, mut swirl, mut transform, children) in swirls.iter_mut() {
-        let Some((at, remaining)) = held(swirl.owner) else {
+    for (entity, mut swirl, children) in swirls.iter_mut() {
+        let Some(remaining) = held(swirl.owner) else {
             commands.entity(entity).despawn();
             continue;
         };
@@ -457,16 +417,13 @@ pub fn update_repentance_swirls(
         let (t0, t1) = (swirl.age, swirl.age + dt);
         swirl.age = t1;
         let s = stature(swirl.is_pet);
-        transform.translation = body_point(REPENTANCE_HEAD, at.translation, swirl.is_pet);
 
-        // Spent sparkles go; the living ones and the stars turn to the camera.
+        // Spent sparkles go; the stars are posed and faded.
         let env = swirl_envelope(t1, remaining);
         for child in children.into_iter().flat_map(|c| c.iter()) {
-            if let Ok((particle, mut part)) = sparkles.get_mut(child) {
+            if let Ok(particle) = sparkles.get(child) {
                 if particle.age >= particle.life {
                     commands.entity(child).despawn();
-                } else if let Some(cam) = cam {
-                    part.rotation = particle_rotation(particle, Quat::IDENTITY, cam);
                 }
                 continue;
             }
@@ -477,9 +434,6 @@ pub fn update_repentance_swirls(
             let k = REPENTANCE_KNOBS;
             part.translation = Vec3::new(pose.at.x * k.size, pose.at.y, pose.at.z * k.size) * s;
             part.scale = Vec3::splat((pose.size * k.size * s).max(1e-3));
-            if let Some(cam) = cam {
-                part.rotation = star_rotation(pose.roll, cam);
-            }
             if let Some(material) = materials.get_mut(&material.0) {
                 material.base_color = Color::srgb_u8(pose.rgb[0], pose.rgb[1], pose.rgb[2])
                     .with_alpha((pose.alpha * env * k.opacity).clamp(0.0, 1.0));
@@ -506,32 +460,29 @@ pub fn update_repentance_swirls(
                     .wrapping_add(swirl.emitted.wrapping_mul(0x85EB_CA6B));
                 swirl.emitted = swirl.emitted.wrapping_add(1);
                 let (offset, velocity) = oneshot_launch(layer, t1, seed);
-                let particle = ClientParticle {
-                    age: 0.0,
-                    life: e.life,
-                    velocity: velocity * s,
-                    gravity: 0.0,
-                    size: e.size.scaled(s),
-                    mid: e.mid,
-                    palette: palette.clone(),
-                    step: 0,
-                    // A star lies at the random roll the bench gives it.
-                    facing: ParticleFacing::Spin {
-                        mrad_per_sec: 0,
-                        start_mrad: (draw(seed, 8) * TAU * 1000.0) as i16,
-                    },
-                    owned: true,
-                };
-                let rotation = cam.map_or(Quat::IDENTITY, |cam| {
-                    particle_rotation(&particle, Quat::IDENTITY, cam)
-                });
                 let sparkle = commands
                     .spawn((
                         Mesh3d(quad.clone()),
                         MeshMaterial3d(palette[0].clone()),
-                        Transform::from_translation((born_at + offset) * s).with_rotation(rotation),
+                        Transform::from_translation((born_at + offset) * s),
                         NotShadowCaster,
-                        particle,
+                        ClientParticle {
+                            age: 0.0,
+                            life: e.life,
+                            velocity: velocity * s,
+                            gravity: 0.0,
+                            size: e.size.scaled(s),
+                            mid: e.mid,
+                            palette: palette.clone(),
+                            step: 0,
+                            // A star lies at the random roll the bench gives
+                            // it.
+                            facing: ParticleFacing::Spin {
+                                mrad_per_sec: 0,
+                                start_mrad: (draw(seed, 8) * TAU * 1000.0) as i16,
+                            },
+                            owned: true,
+                        },
                     ))
                     .id();
                 commands.entity(entity).add_child(sparkle);
@@ -590,6 +541,66 @@ pub fn update_repentance_swirls(
                 .id();
             commands.entity(swirl).add_child(piece);
         }
+    }
+}
+
+/// `BodyPlacement` (PostUpdate): stand each swirl at its victim's rendered
+/// head, turn its stars (rolled along their orbit) and its sparkles to this
+/// frame's camera, and draw the whole swirl held in front of that rendered
+/// body ([`held_whole`]), so a star or sparkle passing behind the head is
+/// still drawn over it, at its pixels, as the bench draws it.
+#[allow(clippy::type_complexity)]
+pub fn place_repentance_swirls(
+    hold: BodyHold,
+    mut swirls: Query<
+        (&RepentanceSwirl, &mut Transform, Option<&Children>),
+        (
+            Without<RepentanceStar>,
+            Without<ClientParticle>,
+            HoldDisjoint,
+        ),
+    >,
+    mut stars: Query<
+        (&RepentanceStar, &mut Transform),
+        (
+            Without<RepentanceSwirl>,
+            Without<ClientParticle>,
+            HoldDisjoint,
+        ),
+    >,
+    mut sparkles: Query<
+        (&ClientParticle, &mut Transform),
+        (
+            Without<RepentanceSwirl>,
+            Without<RepentanceStar>,
+            HoldDisjoint,
+        ),
+    >,
+) {
+    let view = hold.view();
+    for (swirl, mut transform, children) in swirls.iter_mut() {
+        let Some(body) = hold.body(swirl.owner) else {
+            continue;
+        };
+        let head = body.point(REPENTANCE_HEAD);
+        let mut truly: Vec<Vec3> = Vec::new();
+        for child in children.into_iter().flat_map(|c| c.iter()) {
+            if let Ok((particle, mut part)) = sparkles.get_mut(child) {
+                if let Some(v) = view {
+                    part.rotation = particle_rotation(particle, Quat::IDENTITY, v.rotation);
+                }
+                truly.push(head + part.translation);
+            } else if let Ok((star, mut part)) = stars.get_mut(child) {
+                if let Some(v) = view {
+                    let pose = star_pose(star.point, star.trail, swirl.age);
+                    part.rotation = star_rotation(pose.roll, v.rotation);
+                }
+                truly.push(head + part.translation);
+            }
+        }
+        let (drawn, k) = held_whole(view, head, truly, body.capsule());
+        transform.translation = drawn;
+        transform.scale = Vec3::splat(k);
     }
 }
 
@@ -657,26 +668,6 @@ mod tests {
         assert!((total - want).abs() < 1e-3, "{total} vs {want}");
         // About eighteen streaks in all: a 0.33 s puff, densest at 134 ms.
         assert!((total - 18.38).abs() < 0.01, "{total} streaks");
-    }
-
-    /// The lift clears the body's reach by every layer's straying, at
-    /// every camera elevation (the reach is largest straight down).
-    #[test]
-    fn the_impact_lift_clears_the_body_at_every_pitch() {
-        assert!((REPENTANCE_IMPACT_BODY_REACH - 0.8).abs() < 1e-6);
-        let stray = REPENTANCE_IMPACT_LAYERS
-            .iter()
-            .map(impact_excursion)
-            .fold(0.0_f32, f32::max);
-        assert!(
-            (stray - (0.15 * 3f32.sqrt() + 0.21)).abs() < 1e-5,
-            "{stray}"
-        );
-        assert!(REPENTANCE_IMPACT_CAMERA_LIFT > REPENTANCE_IMPACT_BODY_REACH + stray);
-        assert!(
-            REPENTANCE_IMPACT_CAMERA_LIFT < REPENTANCE_IMPACT_BODY_REACH + stray + 0.1,
-            "no farther than it needs"
-        );
     }
 
     #[test]

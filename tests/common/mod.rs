@@ -12,6 +12,7 @@
 
 #![allow(dead_code)]
 
+pub mod drawn_body;
 pub mod pinned_catalogue;
 pub mod source_audit;
 pub mod staged;
