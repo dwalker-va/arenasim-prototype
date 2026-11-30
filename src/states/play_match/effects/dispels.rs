@@ -13,6 +13,7 @@ use crate::states::play_match::effects::backlash::{
     BacklashPending, DISPEL_BACKLASH_SILENCE_DURATION,
 };
 use crate::states::play_match::effects::bloom::BloomPending;
+use crate::states::play_match::heal_numbers;
 use crate::states::play_match::utils::combat_log_id_for;
 
 /// Process pending dispels from Dispel Magic, Cleanse, Devour Magic, Purge or
@@ -34,6 +35,8 @@ pub fn process_dispels(
     teams_no_auras: Query<&Combatant, Without<ActiveAuras>>,
     mut game_rng: ResMut<GameRng>,
     dampening: Res<ArenaDampening>,
+    transforms: Query<&Transform>,
+    mut fct_states: Query<&mut FloatingTextState>,
 ) {
     // Deferred heals to apply after aura processing (avoids borrow conflicts)
     let mut deferred_heals: Vec<(Entity, f32)> = Vec::new();
@@ -166,6 +169,20 @@ pub fn process_dispels(
                 &dampening,
                 heal_amount,
             );
+            // Its green number, by the one rule (`heal_numbers`): a heal that
+            // landed nothing floats nothing. Devour Magic never crits.
+            if let Ok(transform) = transforms.get(heal_entity) {
+                let mut pattern = fct_states.get_mut(heal_entity).ok();
+                heal_numbers::spawn_heal_number(
+                    &mut commands,
+                    heal_numbers::HealNumberAt {
+                        position: transform.translation,
+                        pattern: pattern.as_deref_mut(),
+                    },
+                    actual_heal,
+                    false,
+                );
+            }
             if actual_heal > 0.0 {
                 // Devour Magic is a Felhunter (pet) self-heal — resolve pet-aware.
                 let healer_id = combat_log_id_for(&heal_combatant, pet_query.get(heal_entity).ok());

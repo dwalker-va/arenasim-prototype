@@ -16,6 +16,7 @@
 //!   pulses and an on-use item's heal included;
 //! - a bloom: `process_blooms`;
 //! - a leech heal: `combat_core::leech::land`, Drain Life included;
+//! - a dispel's heal: Devour Magic's self heal, in `process_dispels`;
 //! - a killing-blow save's heal: `consume_killing_blow_signals`.
 //!
 //! `tests/heal_numbers.rs` stages a landing of nothing and a partial one at
