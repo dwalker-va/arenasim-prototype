@@ -599,7 +599,7 @@ pub fn spawn_innerfocus_impacts(
     mut assets: Local<Option<InnerFocusAssets>>,
     mut hand_assets: Local<Option<HealCastAssets>>,
     landings: Query<(Entity, &AuraLanding)>,
-    bearers: Query<(Has<Pet>, Has<PolymorphedVisual>), With<Combatant>>,
+    bearers: Query<Has<Pet>, With<Combatant>>,
     casters: Query<&Children>,
     bodies: Query<(), With<VisualBody>>,
 ) {
@@ -608,7 +608,7 @@ pub fn spawn_innerfocus_impacts(
             continue;
         };
         commands.entity(marker).despawn();
-        let Ok((is_pet, sheep)) = bearers.get(landing.target) else {
+        let Ok(is_pet) = bearers.get(landing.target) else {
             continue;
         };
         let look = kind.look();
@@ -638,7 +638,8 @@ pub fn spawn_innerfocus_impacts(
                     emitted: 0,
                 },
                 Transform::default(),
-                hidden(sheep),
+                // Hidden on a sheep by its update, which runs this frame.
+                Visibility::default(),
                 PlayMatchEntity,
             ))
             .id();
@@ -852,6 +853,36 @@ mod tests {
             assert!((b - want).abs() < 1e-5, "star {i}: {b} vs {want}");
         }
         assert_eq!(FOCUS_CHEST, 1.45);
+    }
+
+    /// A riding piece takes its look's `size` and `opacity`: every shipped
+    /// knob is 1.0, so only a constructed one shows they are read.
+    #[test]
+    fn the_riding_pieces_take_the_looks_size_and_opacity() {
+        let (right, forward) = (Vec3::X, Vec3::Z);
+        let half = OneShotKnobs {
+            size: 0.5,
+            opacity: 0.25,
+            ..CLIENT_KNOBS
+        };
+        for piece in INNER_FOCUS_LOOK.pieces() {
+            let age = 0.25;
+            let (Some(full), Some(knobbed)) = (
+                flash_piece_pose(piece, age, right, forward, CLIENT_KNOBS),
+                flash_piece_pose(piece, age, right, forward, half),
+            ) else {
+                continue;
+            };
+            assert!((knobbed.size - full.size * 0.5).abs() < 1e-6, "{piece:?}");
+            assert!(
+                (knobbed.alpha - full.alpha * 0.25).abs() < 1e-6,
+                "{piece:?}"
+            );
+            assert_eq!(
+                knobbed.at, full.at,
+                "{piece:?}: size scales the sprite only"
+            );
+        }
     }
 
     /// The comets' plane turns with the drawn body's facing, its spin
