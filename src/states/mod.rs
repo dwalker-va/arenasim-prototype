@@ -1031,7 +1031,7 @@ impl Plugin for StatesPlugin {
                     play_match::place_bleed_droplets,
                     play_match::place_demonology_landings,
                     play_match::place_ua_states,
-                    play_match::place_mana_funnel_stars,
+                    play_match::place_mana_funnel_channels,
                     play_match::billboard_heal_impacts,
                 ),
                 // The Medallion's gold ribbon, on its wearer's drawn body
@@ -1067,6 +1067,20 @@ impl Plugin for StatesPlugin {
                 play_match::hold_body_particles,
                 play_match::place_paladin_oneshots,
                 play_match::place_repentance_swirls,
+            )
+                .in_set(play_match::BodyPlacement),
+        )
+        // The Warlock DoT rigs — the kit-117 apply burst, Corruption's shroud
+        // and the curse apparitions (`warlock_dots.rs`) — and Immolate's burn
+        // (`immolate.rs`): each stood on its victim's drawn body, turned to
+        // the camera and held whole in front of the body.
+        .add_systems(
+            PostUpdate,
+            (
+                play_match::place_dot_apply_bursts,
+                play_match::place_corruption_shrouds,
+                play_match::place_curse_apparitions,
+                play_match::place_immolate_burns,
             )
                 .in_set(play_match::BodyPlacement),
         )
@@ -1524,9 +1538,9 @@ impl Plugin for StatesPlugin {
         // rune circle), and UA's authored violet glow + crackle.
         // Aura-keyed and graphical only — never registered in headless
         // systems.rs. Chained: animates must see the rigs `spawn` just
-        // built, the particle pass must see the pieces the animates
-        // emitted, and the billboard pass (fed by the apparition
-        // orientation pass) runs on the final poses.
+        // built, and the particle pass must see the pieces the animates
+        // emitted. Each rig is stood on its victim's drawn body, turned and
+        // held by its `BodyPlacement` system (above).
         .add_systems(
             Update,
             (
@@ -1536,9 +1550,7 @@ impl Plugin for StatesPlugin {
                 play_match::animate_curse_apparitions, // Curse envelopes + emitters
                 play_match::animate_ua_states,         // Glow pulse + crackle
                 play_match::age_warlock_dot_particles, // Motes/wisps/bolts age out
-                play_match::orient_curse_apparitions,  // Yaw skulls / spin the rune ring
-                play_match::billboard_warlock_dot_visuals, // Face the flat pieces (UA's held in PostUpdate)
-                play_match::cleanup_warlock_dot_visuals,   // End states at aura end
+                play_match::cleanup_warlock_dot_visuals, // End states at aura end
             )
                 .chain()
                 .after(CombatSystemPhase::CombatResolution)
@@ -1568,14 +1580,15 @@ impl Plugin for StatesPlugin {
         // embers, for as long as the DoT runs. Routed through the shared
         // DoT router (`DotStateVisual`). Graphical only — never registered
         // in headless systems.rs. Chained: the animate pass must see the rig
-        // `spawn` just built, and the billboard runs on final positions.
+        // `spawn` just built. The rig stands on the victim's drawn feet, its
+        // sparks turned upright to the camera, in `place_immolate_burns`, a
+        // `BodyPlacement` system (above).
         .add_systems(
             Update,
             (
                 play_match::spawn_immolate_burns,   // Detect Immolate, build the rig
-                play_match::animate_immolate_burns, // Follow the victim, emit licks + embers
+                play_match::animate_immolate_burns, // Emit licks + embers
                 play_match::age_immolate_sparks,    // Rise, ramp, retire
-                play_match::billboard_immolate_sparks, // Upright, camera-facing
                 play_match::cleanup_immolate_burns, // End the fire with the DoT
             )
                 .chain()

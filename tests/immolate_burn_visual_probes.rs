@@ -21,7 +21,7 @@ use arenasim::states::play_match::components::{
     ActiveAuras, Aura, AuraType, Combatant, Pet, PetType,
 };
 use arenasim::states::play_match::{
-    age_immolate_sparks, animate_immolate_burns, billboard_immolate_sparks, cleanup_immolate_burns,
+    age_immolate_sparks, animate_immolate_burns, cleanup_immolate_burns, place_immolate_burns,
     ramp_keyed, spark_alpha, spark_half_size, spawn_immolate_burns, ImmolateBurnRig, ImmolateSpark,
     ImmolateSparkKind, COMBATANT_BODY_RADIUS, CORRUPTION_AURA, CROWN_Y, EMBER_LIFE, EMBER_RATE,
     FLAME_LIFE, FLAME_RATE, FLAME_RING_INNER, FLAME_RING_OUTER, IMMOLATE_AURA,
@@ -67,8 +67,9 @@ impl Harness {
                 spawn_immolate_burns,
                 animate_immolate_burns,
                 age_immolate_sparks,
-                billboard_immolate_sparks,
                 cleanup_immolate_burns,
+                // A `BodyPlacement` system (PostUpdate in the client).
+                place_immolate_burns,
             )
                 .chain(),
         );

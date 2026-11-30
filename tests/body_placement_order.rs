@@ -37,7 +37,7 @@ use arenasim::states::{GameState, StatesPlugin};
 
 /// Every `BodyPlacement` system, by name. Adding one, or taking one out, is an
 /// edit here: membership is a judgement the schedule cannot make for itself.
-const PLACEMENTS: [&str; 29] = [
+const PLACEMENTS: [&str; 33] = [
     "place_shield_cards",
     "place_vengeance_hands",
     "place_shadow_hands",
@@ -56,7 +56,7 @@ const PLACEMENTS: [&str; 29] = [
     "place_bleed_droplets",
     "place_demonology_landings",
     "place_ua_states",
-    "place_mana_funnel_stars",
+    "place_mana_funnel_channels",
     "billboard_heal_impacts",
     "place_holy_nova_domes",
     "place_holy_star_falls",
@@ -67,6 +67,10 @@ const PLACEMENTS: [&str; 29] = [
     "hold_body_particles",
     "place_paladin_oneshots",
     "place_repentance_swirls",
+    "place_dot_apply_bursts",
+    "place_corruption_shrouds",
+    "place_curse_apparitions",
+    "place_immolate_burns",
 ];
 
 /// The client app with everything `StatesPlugin` needs, minus the window and
@@ -441,13 +445,13 @@ const ORDERINGS: [(&str, &str, &str); 41] = [
     ),
     (
         "animate_ua_states",
-        "billboard_warlock_dot_visuals",
-        "the glow turns after it is sized",
+        "age_warlock_dot_particles",
+        "a bolt ages from the frame it is born",
     ),
     (
-        "billboard_warlock_dot_visuals",
+        "age_warlock_dot_particles",
         "cleanup_warlock_dot_visuals",
-        "a state ends after its last pose",
+        "a state ends after its last frame's ageing",
     ),
     (
         "fire_expose_armor_crests",

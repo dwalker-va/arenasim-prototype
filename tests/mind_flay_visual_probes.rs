@@ -27,7 +27,7 @@ use arenasim::states::play_match::components::{
 };
 use arenasim::states::play_match::{
     animate_client_particles, animate_mind_flay_channels, beam_flip, beam_joints, beam_segments,
-    billboard_mind_flay_particles, mana_funnel_flicker, place_mana_funnel_stars,
+    billboard_mind_flay_particles, mana_funnel_flicker, place_mana_funnel_channels,
     sync_mind_flay_channels, BeamTexture, ChannelBeam, ChannelVisual, EmitterSprite,
     ManaFunnelChannel, ManaFunnelStar, ManaFunnelStarQuad, StarEnd, StarQuad, MANA_BEAM,
     MANA_FUNNEL_FLICKER, MIND_FLAY_SPARK_EMITTER, MIND_FLAY_WISP_EMITTER,
@@ -229,7 +229,7 @@ impl Harness {
                 animate_client_particles,
                 billboard_mind_flay_particles,
                 // A `BodyPlacement` system (PostUpdate in the client).
-                place_mana_funnel_stars,
+                place_mana_funnel_channels,
             )
                 .chain(),
         );
@@ -560,6 +560,32 @@ fn a_mind_flay_draws_two_stars_and_a_beam_as_the_bench_does() {
     );
 }
 
+/// The star at `end` is drawn on its anchor `at` — on the anchor's view ray at
+/// the ratio of its own scale, a homothety about the eye — and at least as
+/// far in front as the anchor's own hold puts it: the victim's star is held
+/// whole with its particles, so the deepest of them sets its ratio.
+fn assert_on_anchor(
+    h: &Harness,
+    root: Entity,
+    end: StarEnd,
+    at: Vec3,
+    body: Vec3,
+    cam: &Transform,
+) {
+    let t = h.transform(h.star(root, end));
+    let k = t.scale.x;
+    let want = cam.translation + (at - cam.translation) * k;
+    assert!(
+        near(t.translation, want),
+        "{end:?}: {} vs {want}",
+        t.translation
+    );
+    assert!(
+        k <= held(at, body, false, cam).1 + 1e-5,
+        "{end:?}: scale {k}, less held than its anchor"
+    );
+}
+
 /// The stars sit on the Priest's main spell hand and on the victim's chest,
 /// each held in front of its unit's body; they follow both units, and so does
 /// the beam, whose ends stay on the hand and the chest themselves.
@@ -572,12 +598,7 @@ fn the_stars_sit_on_the_hand_and_the_chest_and_follow() {
     h.tick(2);
     let root = h.visuals()[0].0;
     assert_held(&h, root, StarEnd::Hand, held(HAND, PRIEST_AT, false, &cam));
-    assert_held(
-        &h,
-        root,
-        StarEnd::Chest,
-        held(CHEST, VICTIM_AT, false, &cam),
-    );
+    assert_on_anchor(&h, root, StarEnd::Chest, CHEST, VICTIM_AT, &cam);
     let p = h.positions(h.beam(root));
     let (first, last) = ((p[0] + p[1]) / 2.0, (p[p.len() - 2] + p[p.len() - 1]) / 2.0);
     assert!(near(first, HAND) && near(last, CHEST), "{first} .. {last}");
@@ -594,11 +615,13 @@ fn the_stars_sit_on_the_hand_and_the_chest_and_follow() {
     let hand = Vec3::new(-10.72, 1.05, -0.3);
     let chest = Vec3::new(2.0, 1.55, 8.0);
     assert_held(&h, root, StarEnd::Hand, held(hand, PRIEST_AT, false, &cam));
-    assert_held(
+    assert_on_anchor(
         &h,
         root,
         StarEnd::Chest,
-        held(chest, Vec3::new(2.0, 1.0, 8.0), false, &cam),
+        chest,
+        Vec3::new(2.0, 1.0, 8.0),
+        &cam,
     );
     let p = h.positions(h.beam(root));
     let (first, last) = ((p[0] + p[1]) / 2.0, (p[p.len() - 2] + p[p.len() - 1]) / 2.0);
