@@ -1831,13 +1831,19 @@ scripts/gate.py show [--step test:registration_audit]   # the record, or one ste
   symbol resolves, a binary that can carry another tree's code. rustc
   publishes a session before it links, so the failure repeats on every build
   after. After every cut, and before every run, gate.py drops the incremental
-  directory of each crate a killed rustc left mid-session (`s-*-working`, its
-  lock free), under cargo's build lock. A `cargo test` that still fails to
-  link on an undefined Rust symbol (a mangled or `.llvm.` name, which no
-  source can leave undefined) met a poison published earlier: gate.py runs
-  `cargo clean --profile dev` for the workspace and the step once more, and
-  says so. If it fails a second time, the step is RED and the output names the
-  cause. Your own cargo killed by a tool timeout can poison your worktree the
+  directory of every crate holding an unfinished session (`s-*-working`) that
+  no rustc owns, under cargo's build lock. That is what a killed rustc leaves,
+  and also what one that stopped on a compile error leaves; the two are not
+  told apart, and the second only costs its crate the cache. A `cargo test`
+  whose link fails before any test binary runs, on an undefined Rust symbol
+  in rustc's linker report (a v0 path with its `Cs…_` crate root, a promoted
+  `anon` constant, or a legacy `17h<hash>E` name, none of which source can
+  leave undefined), met a poison published earlier: gate.py runs
+  `cargo clean --profile dev` for the workspace and the step again, and says
+  so. It cleans once per tree and target directory, remembered in the record
+  across calls (a clean the budget cuts is owed and runs first in the next
+  call); a stale link after that clean is the step's RED, with the cause
+  named. Your own cargo killed by a tool timeout can poison your worktree the
   same way, and the next cargo you run publishes it.
 - **The build environment is part of the key**: `RUSTFLAGS`, `RUSTDOCFLAGS`,
   `CARGO_ENCODED_RUSTFLAGS`, `CARGO_ENCODED_RUSTDOCFLAGS`, `RUSTC`, `RUSTDOC`,
