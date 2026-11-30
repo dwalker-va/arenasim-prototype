@@ -5,7 +5,7 @@ use bevy::render::render_asset::RenderAssetUsages;
 use bevy::render::render_resource::PrimitiveTopology;
 use bevy::render::view::NoFrustumCulling;
 
-use super::body_hold::{held_in, BodyHold, HoldDisjoint};
+use super::body_hold::{held_whole, BodyHold, HoldDisjoint, RenderedBody};
 use super::heal_cast::spell_hand_local;
 use super::hunter_shots::{
     particle_rotation, spawn_client_particle, ClientEmitter, EmitterAssets, EmitterSprite,
@@ -58,18 +58,24 @@ use crate::states::play_match::components::*;
 //
 // - The caster's star sits on the shipped spell-hand socket
 //   (`heal_cast::spell_hand_local`, the main hand), not the bench's
-//   0.45 yd offset, which is inside the 0.5 yd capsule.
-// - Both stars, and the emitters on the victim's, are held in front of their
-//   unit's rendered body — the shared body hold (`body_hold.rs`,
-//   [`place_mana_funnel_stars`]) — so they sort in front of the body and a
-//   stacked Corruption shroud. Those are translucent and drawn back to front
-//   with no depth write, so a star at the body's centre sorts behind it and
-//   reads as a dim annulus round the silhouette — the UA glow's fix
-//   (`warlock_dots.rs`). A hand on the far side of the Priest comes round in
-//   front of it. The move is along the view ray and the star is scaled by
-//   the same ratio, so each star stays on its anchor on screen, at its size.
-// - The beam's ends stay on the hand and the chest themselves: it runs into
-//   the victim's body.
+//   0.45 yd offset, which is inside the 0.5 yd capsule. Both ends are read
+//   off the units' DRAWN bodies (`body_hold.rs`): the hand moves with the
+//   caster's walk bob, swing lean and Cyclone lift, the chest with the
+//   victim's, so the stars and the beam's ends stay on the bodies the player
+//   sees.
+// - Both stars, with the emitters' particles on the victim's, are held whole
+//   in front of their unit's rendered body — the shared body hold
+//   (`body_hold.rs`, [`place_mana_funnel_channels`]) — so they sort in front
+//   of the body and a stacked Corruption shroud. Those are translucent and
+//   drawn back to front with no depth write, so a star at the body's centre
+//   sorts behind it and reads as a dim annulus round the silhouette — the UA
+//   glow's fix (`warlock_dots.rs`) — and a particle flying behind the chest
+//   is lost. A hand on the far side of the Priest comes round in front of
+//   it. The move is a homothety about the eye at the ratio that brings the
+//   star's deepest piece in front, so each star stays on its anchor on
+//   screen, at its size.
+// - The beam's ends stay on the drawn hand and chest themselves, unheld: it
+//   runs into the victim's body.
 //
 // Lifecycle: a channel visual exists exactly while its caster is alive and
 // channelling a mapped ability, uninterrupted, on a living target. An
@@ -185,14 +191,16 @@ pub fn mana_funnel_flicker(age: f32) -> f32 {
     MANA_FUNNEL_FLICKER[step % MANA_FUNNEL_FLICKER.len()]
 }
 
-/// The caster's star: on the main spell hand's socket, turned with the caster.
-pub fn mana_funnel_hand(caster: &Transform) -> Vec3 {
-    caster.translation + caster.rotation * spell_hand_local(1.0)
+/// The caster's star: on the main spell hand's socket of its DRAWN body,
+/// turned with the caster and moved with its body (the walk bob, the swing's
+/// lean and step, the Cyclone lift).
+pub fn mana_funnel_hand(caster: &RenderedBody) -> Vec3 {
+    caster.on_body(spell_hand_local(1.0))
 }
 
-/// The victim's star: at its chest attachment (a pet's, for a pet).
-pub fn mana_funnel_chest(target: &Transform, is_pet: bool) -> Vec3 {
-    impact_origin(ImpactAnchor::Chest, target.translation, is_pet)
+/// The victim's star: at its drawn chest attachment (a pet's, for a pet).
+pub fn mana_funnel_chest(target: &RenderedBody) -> Vec3 {
+    impact_origin(ImpactAnchor::Chest, target.root, target.is_pet)
 }
 
 /// The bench's glow falloff (its `bbGlow` gradient): full at the centre, 0.45
@@ -541,6 +549,9 @@ pub struct ManaFunnelChannel {
     pub ability: AbilityType,
     /// Seconds since the channel's visual appeared.
     pub age: f32,
+    /// The age this frame's pose was taken at: the flicker's and the beam's
+    /// clock ([`animate_mind_flay_channels`] ages the channel after posing).
+    pub pose_age: f32,
     /// Particles owed but not yet emitted, per emitter.
     pub carry: [f32; 2],
     /// Particles emitted, the scatter's seed.
@@ -667,6 +678,7 @@ pub fn sync_mind_flay_channels(
                     target,
                     ability,
                     age: 0.0,
+                    pose_age: 0.0,
                     carry: [0.0; 2],
                     emitted: 0,
                 },
@@ -717,10 +729,10 @@ pub fn sync_mind_flay_channels(
     }
 }
 
-/// Pose every channel visual: each star on its end (held in front of its body
-/// by [`place_mana_funnel_stars`]), its quads facing the camera at the
-/// flicker's scale; the beam rebuilt from hand to
-/// chest; the victim star's spent particles retired and owed ones emitted.
+/// Pose every channel visual's clocks and emitters: each star quad at its
+/// size times the flicker; the victim star's spent particles retired and owed
+/// ones emitted. Where the stars and the beam stand is
+/// [`place_mana_funnel_channels`]'s, on the drawn bodies.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn animate_mind_flay_channels(
     mut commands: Commands,
@@ -729,89 +741,34 @@ pub fn animate_mind_flay_channels(
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut emitters: Local<Option<EmitterAssets>>,
-    camera: Query<
-        &Transform,
-        (
-            With<Camera3d>,
-            Without<ManaFunnelStar>,
-            Without<ManaFunnelStarQuad>,
-        ),
-    >,
     mut channels: Query<(&mut ManaFunnelChannel, &Children)>,
-    units: Query<
-        (&Transform, Option<&Pet>),
-        (
-            With<Combatant>,
-            Without<ManaFunnelStar>,
-            Without<ManaFunnelStarQuad>,
-        ),
-    >,
-    mut stars: Query<
-        (&ManaFunnelStar, &mut Transform, &Children),
-        (
-            Without<ManaFunnelStarQuad>,
-            Without<Camera3d>,
-            Without<Combatant>,
-        ),
-    >,
-    mut quads: Query<
-        (&ManaFunnelStarQuad, &mut Transform),
-        (
-            Without<ManaFunnelStar>,
-            Without<Camera3d>,
-            Without<Combatant>,
-        ),
-    >,
-    beams: Query<(&ChannelBeam, &Mesh3d)>,
+    units: Query<(), With<Combatant>>,
+    stars: Query<(&ManaFunnelStar, &Children)>,
+    mut quads: Query<(&ManaFunnelStarQuad, &mut Transform)>,
     particles: Query<&ClientParticle>,
 ) {
     let dt = time.delta_secs();
-    let cam = camera.iter().next().copied();
-    let eye = cam.map(|c| c.translation);
-    let cam_rotation = cam.map_or(Quat::IDENTITY, |c| c.rotation);
-    let (cam_right, cam_up) = (cam_rotation * Vec3::X, cam_rotation * Vec3::Y);
     for (mut channel, children) in channels.iter_mut() {
-        let (Ok((caster, _)), Ok((target, pet))) =
-            (units.get(channel.caster), units.get(channel.target))
-        else {
+        if !units.contains(channel.caster) || !units.contains(channel.target) {
             continue;
-        };
-        let hand = mana_funnel_hand(caster);
-        let chest = mana_funnel_chest(target, pet.is_some());
+        }
         let age = channel.age;
+        channel.pose_age = age;
         let flicker = mana_funnel_flicker(age);
         let mut chest_star = None;
         for child in children.iter() {
-            if let Ok((star, mut at, pieces)) = stars.get_mut(child) {
-                at.translation = match star.end {
-                    StarEnd::Hand => hand,
-                    StarEnd::Chest => {
-                        chest_star = Some(child);
-                        chest
-                    }
-                };
-                for piece in pieces.iter() {
-                    if let Ok((quad, mut pose)) = quads.get_mut(piece) {
-                        pose.rotation = cam_rotation;
-                        pose.scale =
-                            Vec3::new(quad.quad.size() * flicker, quad.quad.size() * flicker, 1.0);
-                    } else if particles.get(piece).is_ok_and(|p| p.age >= p.life) {
-                        commands.entity(piece).despawn();
-                    }
-                }
-            } else if let Ok((beam, mesh)) = beams.get(child) {
-                if let Some(m) = meshes.get_mut(&mesh.0) {
-                    let style = beam.style;
-                    let joints = beam_joints(
-                        &style,
-                        hand,
-                        chest,
-                        beam_flip(&style, age),
-                        cam_right,
-                        cam_up,
-                    );
-                    let view = eye.unwrap_or(hand + Vec3::Y);
-                    *m = beam_mesh(&beam_edges(&joints, style.width, view), view);
+            let Ok((star, pieces)) = stars.get(child) else {
+                continue;
+            };
+            if star.end == StarEnd::Chest {
+                chest_star = Some(child);
+            }
+            for piece in pieces.iter() {
+                if let Ok((quad, mut pose)) = quads.get_mut(piece) {
+                    pose.scale =
+                        Vec3::new(quad.quad.size() * flicker, quad.quad.size() * flicker, 1.0);
+                } else if particles.get(piece).is_ok_and(|p| p.age >= p.life) {
+                    commands.entity(piece).despawn();
                 }
             }
         }
@@ -855,33 +812,88 @@ pub fn animate_mind_flay_channels(
     }
 }
 
-/// `BodyPlacement` (PostUpdate): hold each star — and with it the victim
-/// star's particles, its children — in front of its unit's rendered body
-/// (the shared body hold): the star slides along its own view ray and the
-/// whole star is scaled by the same ratio, so every piece of it covers the
-/// pixels it would have.
+/// `BodyPlacement` (PostUpdate): stand every channel visual on its two DRAWN
+/// bodies (`body_hold.rs`) — the caster's star on its drawn spell hand, the
+/// victim's on its drawn chest — and hold each star whole, with the victim
+/// star's live particles (its children, which the particle ager moves in its
+/// frame), in front of its unit's rendered body ([`held_whole`]): one
+/// homothety about the eye, at the ratio that brings its deepest piece in
+/// front, so every piece covers the pixels it would have. Each star quad
+/// faces the camera as it stands this frame. The beam is rebuilt from the
+/// drawn hand to the drawn chest themselves, unheld: it runs into the victim.
 #[allow(clippy::type_complexity)]
-pub fn place_mana_funnel_stars(
+pub fn place_mana_funnel_channels(
     hold: BodyHold,
+    mut meshes: ResMut<Assets<Mesh>>,
     channels: Query<(&ManaFunnelChannel, &Children)>,
-    mut stars: Query<(&ManaFunnelStar, &mut Transform), HoldDisjoint>,
+    mut stars: Query<
+        (&ManaFunnelStar, &mut Transform, &Children),
+        (
+            Without<ManaFunnelStarQuad>,
+            Without<ClientParticle>,
+            HoldDisjoint,
+        ),
+    >,
+    mut pieces: Query<
+        (
+            Has<ManaFunnelStarQuad>,
+            Option<&ClientParticle>,
+            &mut Transform,
+        ),
+        (
+            Or<(With<ManaFunnelStarQuad>, With<ClientParticle>)>,
+            Without<ManaFunnelStar>,
+            HoldDisjoint,
+        ),
+    >,
+    beams: Query<(&ChannelBeam, &Mesh3d)>,
 ) {
     let view = hold.view();
+    let cam_rotation = view.map_or(Quat::IDENTITY, |v| v.rotation);
+    let (cam_right, cam_up) = (cam_rotation * Vec3::X, cam_rotation * Vec3::Y);
     for (channel, children) in channels.iter() {
+        let (Some(caster), Some(target)) = (hold.body(channel.caster), hold.body(channel.target))
+        else {
+            continue;
+        };
+        let hand = mana_funnel_hand(&caster);
+        let chest = mana_funnel_chest(&target);
         for child in children.iter() {
-            let Ok((star, mut at)) = stars.get_mut(child) else {
-                continue;
-            };
-            let unit = match star.end {
-                StarEnd::Hand => channel.caster,
-                StarEnd::Chest => channel.target,
-            };
-            let Some(body) = hold.body(unit) else {
-                continue;
-            };
-            let (drawn, k) = held_in(view, at.translation, body.capsule());
-            at.translation = drawn;
-            at.scale = Vec3::splat(k);
+            if let Ok((star, mut at, star_pieces)) = stars.get_mut(child) {
+                let (anchor, body) = match star.end {
+                    StarEnd::Hand => (hand, &caster),
+                    StarEnd::Chest => (chest, &target),
+                };
+                let mut truly: Vec<Vec3> = Vec::new();
+                for piece in star_pieces.iter() {
+                    let Ok((is_quad, particle, mut pose)) = pieces.get_mut(piece) else {
+                        continue;
+                    };
+                    if is_quad && view.is_some() {
+                        pose.rotation = cam_rotation;
+                    }
+                    if particle.is_none_or(|p| p.age < p.life) {
+                        truly.push(anchor + pose.translation);
+                    }
+                }
+                let (drawn, k) = held_whole(view, anchor, truly, body.capsule());
+                at.translation = drawn;
+                at.scale = Vec3::splat(k);
+            } else if let Ok((beam, mesh)) = beams.get(child) {
+                if let Some(m) = meshes.get_mut(&mesh.0) {
+                    let style = beam.style;
+                    let joints = beam_joints(
+                        &style,
+                        hand,
+                        chest,
+                        beam_flip(&style, channel.pose_age),
+                        cam_right,
+                        cam_up,
+                    );
+                    let eye = view.map_or(hand + Vec3::Y, |v| v.eye);
+                    *m = beam_mesh(&beam_edges(&joints, style.width, eye), eye);
+                }
+            }
         }
     }
 }

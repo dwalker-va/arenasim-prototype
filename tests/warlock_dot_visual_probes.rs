@@ -36,11 +36,12 @@ use arenasim::states::play_match::components::{
 };
 use arenasim::states::play_match::{
     age_warlock_dot_particles, animate_corruption_shrouds, animate_curse_apparitions,
-    animate_dot_apply_bursts, animate_ua_states, billboard_warlock_dot_visuals,
-    cleanup_warlock_dot_visuals, curse_envelope, curse_spec, dot_anchor, hide_dot_states_on_sheep,
-    orient_curse_apparitions, place_ua_states, shroud_alpha, spawn_warlock_dot_visuals,
-    ua_crackle_k, APPLY_BURST_LIFE, COA_AURA, CORRUPTION_AURA, CURSE_SUSTAIN_WHISPER, PULSE_PERIOD,
-    SHROUD_DARKNESS, SHROUD_RADIUS, UA_AURA, UA_CRACKLE_PERIOD, UA_CRACKLE_SECS, UA_PULSE_PERIOD,
+    animate_dot_apply_bursts, animate_ua_states, cleanup_warlock_dot_visuals, curse_envelope,
+    curse_spec, dot_anchor, hide_dot_states_on_sheep, place_corruption_shrouds,
+    place_curse_apparitions, place_dot_apply_bursts, place_ua_states, shroud_alpha,
+    spawn_warlock_dot_visuals, ua_crackle_k, APPLY_BURST_LIFE, COA_AURA, CORRUPTION_AURA,
+    CURSE_SUSTAIN_WHISPER, PULSE_PERIOD, SHROUD_DARKNESS, SHROUD_RADIUS, UA_AURA,
+    UA_CRACKLE_PERIOD, UA_CRACKLE_SECS, UA_PULSE_PERIOD,
 };
 use arenasim::states::play_match::{
     COMBATANT_BODY_RADIUS, IMPACT_HEAD_Y, IMPACT_PET_BODY_Y, IMPACT_PET_STATURE, UA_GLOW_RADIUS,
@@ -85,11 +86,12 @@ impl Harness {
                 animate_curse_apparitions,
                 animate_ua_states,
                 age_warlock_dot_particles,
-                orient_curse_apparitions,
-                billboard_warlock_dot_visuals,
                 cleanup_warlock_dot_visuals,
                 // `BodyPlacement` (PostUpdate in the client) and the sheep
                 // rule beside it.
+                place_dot_apply_bursts,
+                place_corruption_shrouds,
+                place_curse_apparitions,
                 place_ua_states,
                 hide_dot_states_on_sheep,
             )
@@ -257,6 +259,33 @@ impl Harness {
             .collect()
     }
 
+    /// Where a point drawn at `p` on `piece` truly is. With a camera each
+    /// rig but UA's is drawn held whole in front of its victim's body — a
+    /// homothety about the camera's eye by the rig's scale
+    /// (`warlock_dots.rs`, *Placement*) — so a geometry probe undoes it.
+    fn truly(&mut self, piece: Entity, p: Vec3) -> Vec3 {
+        let rig = self
+            .app
+            .world()
+            .get::<ChildOf>(piece)
+            .map_or(piece, |c| c.parent());
+        let k = self
+            .app
+            .world()
+            .get::<GlobalTransform>(rig)
+            .expect("rig")
+            .scale()
+            .x;
+        let mut q = self
+            .app
+            .world_mut()
+            .query_filtered::<&Transform, With<Camera3d>>();
+        match q.iter(self.app.world()).next() {
+            Some(cam) => cam.translation + (p - cam.translation) / k,
+            None => p,
+        }
+    }
+
     fn count<C: Component>(&mut self) -> usize {
         let mut q = self.app.world_mut().query::<&C>();
         q.iter(self.app.world()).count()
@@ -373,10 +402,10 @@ fn coa_skull_hangs_above_the_head_and_dissolves_while_the_curse_runs_on() {
 
     let head_world_y = at.y + IMPACT_HEAD_Y;
     let craniums: Vec<Vec3> = h
-        .sprites()
+        .sprite_entities()
         .into_iter()
-        .filter(|(role, _)| matches!(role, DotSpriteRole::SkullCranium))
-        .map(|(_, g)| g.translation())
+        .filter(|(_, role, _)| matches!(role, DotSpriteRole::SkullCranium))
+        .map(|(e, _, g)| h.truly(e, g.translation()))
         .collect();
     assert_eq!(craniums.len(), 1, "one skull cranium");
     let cranium = craniums[0];
@@ -951,10 +980,10 @@ fn pet_dots_use_the_pet_stature_correction() {
         "constant drift — update this probe's derivation: {pet_head_y}"
     );
     let craniums: Vec<Vec3> = h
-        .sprites()
+        .sprite_entities()
         .into_iter()
-        .filter(|(role, _)| matches!(role, DotSpriteRole::SkullCranium))
-        .map(|(_, g)| g.translation())
+        .filter(|(_, role, _)| matches!(role, DotSpriteRole::SkullCranium))
+        .map(|(e, _, g)| h.truly(e, g.translation()))
         .collect();
     assert_eq!(craniums.len(), 1);
     let cranium = craniums[0];
@@ -1106,19 +1135,19 @@ fn cot_rune_circle_rings_the_chest_facing_outward_and_turns() {
 
     // Chest, not head: every piece sits below the head anchor.
     let head_world_y = at.y + IMPACT_HEAD_Y;
-    for (_, role, g) in &sprites {
+    for (e, role, g) in &sprites {
+        let y = h.truly(*e, g.translation()).y;
         assert!(
-            g.translation().y < head_world_y,
-            "{role:?} sits at world y {} — at or above the head anchor {head_world_y}, \
-             but Curse of Tongues attaches at the CHEST",
-            g.translation().y
+            y < head_world_y,
+            "{role:?} sits at world y {y} — at or above the head anchor {head_world_y}, \
+             but Curse of Tongues attaches at the CHEST"
         );
     }
 
     // The discs' rendered rims clear the body capsule (the AS-10
     // buried-inside-the-capsule lesson).
-    for (_, _, g) in &discs {
-        let rim = g.transform_point(Vec3::X);
+    for (e, _, g) in &discs {
+        let rim = h.truly(*e, g.transform_point(Vec3::X));
         let reach = Vec2::new(rim.x - at.x, rim.z - at.z).length();
         assert!(
             reach > COMBATANT_BODY_RADIUS + 0.1,
@@ -1130,8 +1159,8 @@ fn cot_rune_circle_rings_the_chest_facing_outward_and_turns() {
     // Each tablet stands outside the body with its face pointing OUTWARD:
     // the world-space quad normal (local +Z through the propagated
     // transform) aligns with the radial direction from the victim's spine.
-    for (_, _, g) in &tablets {
-        let offset = g.translation() - at;
+    for (e, _, g) in &tablets {
+        let offset = h.truly(*e, g.translation()) - at;
         let outward = Vec3::new(offset.x, 0.0, offset.z);
         assert!(
             outward.length() > COMBATANT_BODY_RADIUS,
@@ -1156,7 +1185,7 @@ fn cot_rune_circle_rings_the_chest_facing_outward_and_turns() {
             .world()
             .get::<GlobalTransform>(tracked)
             .expect("tracked tablet");
-        let d = g.translation() - at;
+        let d = h.truly(tracked, g.translation()) - at;
         d.z.atan2(d.x)
     };
     let before = azimuth(&mut h);
