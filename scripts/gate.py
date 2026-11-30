@@ -54,8 +54,8 @@ may have poisoned (`drop_abandoned_sessions`); the same check runs before
 every run. A `cargo test` whose LINK fails, before any test binary runs, on
 undefined Rust symbols met a poison already published: the workspace's dev
 profile is cleaned and the step run again. One clean per tree and target
-directory, remembered in the record across calls; a stale link after it is
-RED.
+directory, remembered in the record across calls (`--force` does not re-arm
+it); a stale link after it is RED.
 
 **Byte-identity** (`--byte-identity`) builds the base (`--base`; by default
 the `--merged-with` ref itself, else the merge-base of HEAD and `origin/main`;
@@ -1089,9 +1089,11 @@ class RunContext:
         any test binary runs, on undefined Rust symbols met a poison already
         published: the workspace's dev profile is cleaned and the step run
         again. That clean happens ONCE per tree and target directory, across
-        calls (`dev_clean` in the record): owed, it runs first in the next
-        call, done, a stale link after it is the step's RED. Only the run that
-        is returned counts; the cleaned one's lines are in the log.
+        calls (`dev_clean` in the record): owed (the budget cut it), it runs
+        at the next call's first `cargo test` step, before that step's build;
+        done, a stale link after it is the step's RED, and `--force` does not
+        re-arm it. Only the run that is returned counts; the cleaned one's
+        lines are in the log.
         """
         heals = cmd[1] == "test"
         if heals and self._clean_state() == "owed":

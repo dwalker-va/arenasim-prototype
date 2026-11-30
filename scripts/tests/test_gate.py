@@ -1434,6 +1434,8 @@ class CutPoisonsTheIncrementalCache(GateCase):
             ld64 % "_almost.llvm.",
             ld64 % "_Rand_seed",  # C names that start _R
             ld64 % "_RC4", ld64 % "__RC4_set_key", ld64 % "_RIPEMD160", ld64 % "_RNG_init",
+            ld64 % "_RSA_2048_sign", gnu % "RAND_1", ld64 % "_RAND_1",  # _R<alnum>_<digit>
+            ld64 % "_RIPEMD_160_init", gnu % "_RX_3dma",
             gnu % "RNvCs1_3foo3bar",  # no _R: not a mangled name
             ld64 % "__ZN3foo3barE",  # C++, no Rust hash
             ld64 % "_helper.llvm.123",  # a promoted local, but not one rustc named
