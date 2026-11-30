@@ -57,6 +57,17 @@ const VIA_DRAIN: &[AbilityType] = &[
 /// Guarded by `the_interrupt_gestures_are_spawned_and_gated` below.
 const VIA_INTERRUPT: &[AbilityType] = &[AbilityType::Pummel, AbilityType::Kick];
 
+/// The Warlock's curses, which reach the marker through `warlock.rs`'s
+/// `try_cast_curse`: one site for all four, naming its `curse` parameter,
+/// which `try_spread_curses` picks per enemy at runtime. Guarded by
+/// `the_curse_gestures_are_spawned_by_the_one_curse_site` below.
+const VIA_CURSE: &[AbilityType] = &[
+    AbilityType::CurseOfAgony,
+    AbilityType::CurseOfWeakness,
+    AbilityType::CurseOfTongues,
+    AbilityType::CurseOfExhaustion,
+];
+
 fn read(rel: &str) -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
     fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {rel}: {e}"))
@@ -156,7 +167,10 @@ fn every_listed_ability_has_a_spawn_site() {
     // makes the sandbox preview something a real match never shows.
     let scanned = scanned_spawn_sites();
     for ability in listed() {
-        if VIA_DRAIN.contains(&ability) || VIA_INTERRUPT.contains(&ability) {
+        if VIA_DRAIN.contains(&ability)
+            || VIA_INTERRUPT.contains(&ability)
+            || VIA_CURSE.contains(&ability)
+        {
             continue;
         }
         let name = format!("{ability:?}");
@@ -221,4 +235,52 @@ fn the_interrupt_gestures_are_spawned_and_gated() {
         "Wind Shear appears near the gesture guard; it has no weapon sockets \
          and its interrupt answer is victim-side (roadmap B)"
     );
+}
+
+#[test]
+fn the_curse_gestures_are_spawned_by_the_one_curse_site() {
+    // The VIA_CURSE abilities reach the marker through `try_cast_curse`'s
+    // `curse` parameter, which the literal scan cannot resolve. Pin the site:
+    // the function spawns the marker naming `curse`, and the one caller that
+    // picks the curse maps exactly the VIA_CURSE abilities onto it.
+    let src = read("src/states/play_match/class_ai/warlock.rs");
+    let start = src
+        .find("fn try_cast_curse(")
+        .expect("warlock.rs no longer has try_cast_curse — update VIA_CURSE and this test");
+    let body = &src[start..];
+    let body = &body[..body.find("\n}\n").expect("try_cast_curse has no end")];
+    let spawn = body
+        .find("InstantAbilityFired {")
+        .expect("try_cast_curse no longer spawns an InstantAbilityFired");
+    assert!(
+        body[spawn..].contains("ability: curse,"),
+        "try_cast_curse's marker no longer names its curse"
+    );
+
+    let pick = src
+        .find("fn try_spread_curses(")
+        .expect("warlock.rs no longer has try_spread_curses");
+    let pick = &src[pick..];
+    let pick = &pick[..pick.find("\n}\n").expect("try_spread_curses has no end")];
+    let mapped: BTreeSet<String> = pick
+        .match_indices("=> (AbilityType::")
+        .map(|(i, m)| {
+            pick[i + m.len()..]
+                .chars()
+                .take_while(|c| c.is_alphanumeric())
+                .collect()
+        })
+        .collect();
+    let want: BTreeSet<String> = VIA_CURSE.iter().map(|a| format!("{a:?}")).collect();
+    assert_eq!(mapped, want, "the curses try_spread_curses casts");
+    assert!(
+        pick.contains("try_cast_curse("),
+        "try_spread_curses no longer casts through try_cast_curse"
+    );
+    for curse in VIA_CURSE {
+        assert!(
+            InstantAbilityFired::is_spawned_for(*curse),
+            "{curse:?} is spawned by the curse site but not listed"
+        );
+    }
 }

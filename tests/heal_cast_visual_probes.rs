@@ -795,6 +795,58 @@ fn land_instant(h: &mut Harness, caster: Entity, ability: AbilityType) {
     ));
 }
 
+/// A Flash of Light made instant (The Art of War's next-cast modifier) is a
+/// zero-length cast: its `CastingState` comes and goes inside one sim tick,
+/// so no loop ever plays, and its `Landed` marker flashes the Holy launch on
+/// both hands. Its control, a hard-cast Flash of Light, loops two rigs that
+/// the same landing turns into the launch, and flashes no second pair.
+#[test]
+fn an_instant_flash_of_light_flashes_its_holy_hands() {
+    let flash = |h: &mut Harness| -> Vec<(HealCastKind, HealCastPhase)> {
+        let mut q = h.app.world_mut().query::<&HealCastHand>();
+        q.iter(h.app.world()).map(|r| (r.kind, r.phase)).collect()
+    };
+    let is_launch = |rigs: &[(HealCastKind, HealCastPhase)]| {
+        rigs.len() == 2
+            && rigs.iter().all(|(kind, phase)| {
+                *kind == HealCastKind::Holy && matches!(phase, HealCastPhase::Flare { .. })
+            })
+    };
+
+    let mut h = Harness::new();
+    let (paladin, _) = h.spawn_caster(CharacterClass::Paladin, Vec3::new(0.0, 1.0, 0.0));
+    land_instant(&mut h, paladin, AbilityType::FlashOfLight);
+    h.tick(1);
+    let rigs = flash(&mut h);
+    assert!(is_launch(&rigs), "an instant Flash of Light: {rigs:?}");
+
+    // The control: the hard cast loops, and its landing launches that loop.
+    let mut h = Harness::new();
+    let (paladin, _) = h.spawn_caster(CharacterClass::Paladin, Vec3::new(0.0, 1.0, 0.0));
+    h.begin_cast(paladin, AbilityType::FlashOfLight);
+    h.tick(10);
+    let rigs = flash(&mut h);
+    assert_eq!(rigs.len(), 2, "{rigs:?}");
+    assert!(rigs
+        .iter()
+        .all(|(kind, phase)| *kind == HealCastKind::Holy && *phase == HealCastPhase::Loop));
+    h.end_cast(paladin, CastEndingKind::Landed);
+    // The landing names its cast, as `process_casting`'s does.
+    let marker = {
+        let mut q = h.app.world_mut().query::<(Entity, &CastEnding)>();
+        q.iter(h.app.world()).map(|(e, _)| e).next().unwrap()
+    };
+    h.app.world_mut().entity_mut(marker).insert(LandedCast {
+        ability: AbilityType::FlashOfLight,
+    });
+    h.tick(1);
+    let rigs = flash(&mut h);
+    assert!(
+        is_launch(&rigs),
+        "a hard-cast Flash of Light's landing: {rigs:?}"
+    );
+}
+
 fn rig_kinds(h: &mut Harness) -> Vec<HealCastKind> {
     let mut q = h.app.world_mut().query::<&HealCastHand>();
     q.iter(h.app.world()).map(|r| r.kind).collect()
@@ -822,13 +874,17 @@ fn every_druid_cast_reaches_its_hand_family() {
     }
 }
 
-/// The instant entry is the Druid's and nobody else's: every zero-length
-/// cast of every OTHER class lands with no hand rig at all, so their
-/// instants look exactly as they did. Frost Shock — the other zero-length
-/// `CastingState` in real matches — is driven through the full start and
-/// landing, and draws neither a rig nor an orb.
+/// The instant entry is the Druid's and Shadowburn's and nobody else's:
+/// every other zero-length cast of every OTHER class lands with no hand rig
+/// at all, so their instants look exactly as they did. Shadowburn, the
+/// Warlock's zero-length Shadow instant (AS-512), lands its Shadow hands
+/// there. Frost Shock — the other zero-length `CastingState` in real matches
+/// — is driven through the full start and landing, and draws neither a rig
+/// nor an orb.
 #[test]
 fn other_classes_instants_draw_no_hands() {
+    /// The non-Druid instants whose `Landed` marker plays hands.
+    const LANDED_HANDS: [AbilityType; 1] = [AbilityType::Shadowburn];
     let defs = AbilityDefinitions::default();
     let mut h = Harness::new();
     let mut checked = 0;
@@ -839,8 +895,22 @@ fn other_classes_instants_draw_no_hands() {
         let (caster, _) = h.spawn_caster(config.class, Vec3::new(0.0, 1.0, 0.0));
         land_instant(&mut h, caster, *ability);
         h.tick(2);
+        let rigs = h.rigs();
+        if LANDED_HANDS.contains(ability) {
+            assert_eq!(rigs.len(), 2, "{ability:?} lands its hands");
+            // Cleared, so the next ability starts from no rigs.
+            let mut q = h
+                .app
+                .world_mut()
+                .query_filtered::<Entity, With<HealCastHand>>();
+            let hands: Vec<Entity> = q.iter(h.app.world()).collect();
+            for e in hands {
+                h.app.world_mut().entity_mut(e).despawn();
+            }
+            continue;
+        }
         assert_eq!(
-            h.rigs().len(),
+            rigs.len(),
             0,
             "{ability:?} is another class's instant and must draw no hands"
         );

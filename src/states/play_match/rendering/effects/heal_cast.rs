@@ -53,9 +53,10 @@ use std::sync::Arc;
 // `docs/design/2026-10-18-paladin-talent-client-data.md`) add the fifth, the
 // instant Holy flash, and reuse the Arcane hands for Divine Favor (kit 425 is
 // Moonfire's `magic_cast_hand.m2`); both flash off their aura's landing.
-// The Priest's Shadow casts (AS-449) are the sixth, Shadow: the Warlock's
-// `shadow_precast_low_hand.m2` licks and rings (*The Shadow hands* below),
-// looped through Mind Blast's cast bar and played alone by its instants.
+// The Shadow casts are the sixth, Shadow: `shadow_precast_low_hand.m2`'s
+// licks and rings (*The Shadow hands* below), the Priest's (AS-449) and the
+// Warlock's (AS-512), looped through a cast bar and played alone by an
+// instant.
 //
 // Timing is event-edge-driven in the source: the precast loop lives from the
 // cast-start edge to the cast-end edge — its duration IS the actual cast
@@ -397,11 +398,15 @@ pub fn frost_piece_state(role: HealCastPieceRole, age: f32, side: f32) -> (Vec3,
 // Word: Pain (71: kits 217/218), Vampiric Embrace (3582: 217/218), Silence
 // (179: 114/418) and Mind Blast (3057: 114/218) — attaches SpellVisualEffectName
 // 17, `spells/shadow_precast_low_hand.m2` (fdid 166807), at scale 1 to both
-// hands (attach 21 and 22). The same model is the Warlock's cast hand on kits
-// 114/118 (`docs/design/2026-09-06-warlock-dot-client-data.md` §5); nothing
-// drew it before this card, so this is its first implementation. The kits
-// differ only in the body anim (Omni or Directed), which the capsule's cast
-// posture does not distinguish.
+// hands (attach 21 and 22). Kits 114/118 and 217/218 are also the Warlock's
+// cast hands (`docs/design/2026-09-06-warlock-dot-client-data.md` §5,
+// `docs/design/2026-10-17-baseline-kit-client-data.md`): of its book (skill
+// lines 354/355/593, `db2_spell_sweep.py --caster-anims`), the sim's Shadow
+// Bolt, Corruption, Curses of Agony, Tongues and Exhaustion, Death Coil and
+// Siphon Life cast on 114/118; Fear, Curse of Weakness and Life Tap on
+// 217/218; Shadowburn on 114/218 (AS-512). The kits differ only in the body
+// anim (Omni or Directed), which the capsule's cast posture does not
+// distinguish.
 //
 // The model, parsed at build 1.15.9.69547: no mesh, one 1000 ms sequence, and
 // three emitters, all point emitters at the hand, none with a window, all
@@ -434,9 +439,10 @@ pub fn frost_piece_state(role: HealCastPieceRole, age: f32, side: f32) -> (Vec3,
 //   then stop and the rig stays until its last particle has lived out its
 //   life ([`shadow_hand_tail_secs`]), so the hands go out as the client's
 //   particles do, never cut.
-// - **Mind Blast's loop:** its precast kit (114) is the same model, so its
-//   emitters run from the cast's start and the cast kit's second follows the
-//   landing on the same clock; nothing is cut or restarted.
+// - **A cast bar's loop** (Mind Blast, Shadow Bolt, Fear): its precast kit
+//   (114 or 217) is the same model, so its emitters run from the cast's start
+//   and the cast kit's second follows the landing on the same clock; nothing
+//   is cut or restarted.
 // - **Where in a frame a particle is born:** where the hand was at its birth,
 //   the hand's path taken as straight across the frame
 //   ([`place_shadow_hands`]); the client emits at the hand's pose then.
@@ -977,21 +983,28 @@ pub fn spawn_heal_cast_glows(
 /// which names the ability ([`LandedCast`]). Travel Form carries no cast
 /// state at all, so its shift into the form plays it the same way.
 ///
+/// A `Landed` marker is a zero-length cast's when it ended no hand loop
+/// ([`CastHandLoopEnded`], set by [`consume_heal_cast_endings`]): a hard cast
+/// whose loop played launches through that loop. So a cast-time spell made
+/// instant by a next-cast modifier (Shadow Trance's Shadow Bolt) flashes its
+/// hands as any instant does.
+///
 /// Scoped by [`HealCastKind::for_ability`], not by the instant: only the
-/// Druid's instants, Power Word: Shield, Ice Barrier and the Priest's Shadow
-/// instants are routed, so every other instant (Frost Shock among them) still
-/// draws no hands. Runs in `FixedUpdate` after
+/// Druid's instants, Power Word: Shield, Ice Barrier and the Shadow instants
+/// are routed, so every other instant (Frost Shock among them) still draws
+/// no hands. Runs in `FixedUpdate` after
 /// `CombatResolution` and before `consume_cast_ending_signals`, which
 /// despawns the marker; a shift is read the tick it is queued, before
 /// `process_travel_form` resolves it the next tick.
 ///
-/// Power Word: Shield, Ice Barrier, Shadow Word: Pain, Vampiric Embrace and
-/// Silence are applied inline by their class AIs with no cast state, so their
-/// hands play off their [`InstantAbilityFired`] markers instead (read
-/// before `consume_instant_ability_signals` despawns it). An ability that
-/// announces itself through that marker never plays through a `Landed`
-/// marker as well: the animation sandbox lands such an entry through a
-/// zero-length cast AND spawns its marker, and the hands must flash once.
+/// Power Word: Shield, Ice Barrier, Shadow Word: Pain, Vampiric Embrace,
+/// Silence, Life Tap and the Warlock's other inline instants (Corruption, the
+/// curses, Siphon Life, Death Coil) are applied by their class AIs with no
+/// cast state, so their hands play off their [`InstantAbilityFired`] markers
+/// instead (read before `consume_instant_ability_signals` despawns it). An
+/// ability that announces itself through that marker never plays through a
+/// `Landed` marker as well: the animation sandbox lands such an entry through
+/// a zero-length cast AND spawns its marker, and the hands must flash once.
 ///
 /// Divine Shield plays its hands elsewhere, in
 /// [`spawn_divine_shield_cast_hands`], off its own pending component.
@@ -1002,8 +1015,7 @@ pub fn spawn_instant_cast_hands(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
     mut assets: Local<Option<HealCastAssets>>,
-    abilities: Res<crate::states::play_match::ability_config::AbilityDefinitions>,
-    landed: Query<(&CastEnding, &LandedCast), Added<CastEnding>>,
+    landed: Query<(&CastEnding, &LandedCast, Has<CastHandLoopEnded>), Added<CastEnding>>,
     shifts: Query<&ShapeshiftPending, Added<ShapeshiftPending>>,
     fired: Query<&InstantAbilityFired, Added<InstantAbilityFired>>,
     casters: Query<&Children>,
@@ -1013,9 +1025,10 @@ pub fn spawn_instant_cast_hands(
 
     let instants = landed
         .iter()
-        .filter(|(ending, cast)| {
+        .filter(|(ending, cast, loop_ended)| {
             ending.kind == CastEndingKind::Landed
-                && abilities.get_unchecked(&cast.ability).cast_time <= 0.0
+                // A hard cast's loop launched, or stopped, already.
+                && !loop_ended
                 && !InstantAbilityFired::is_spawned_for(cast.ability)
                 // Divine Shield's hands come off its own pending component
                 // (`spawn_divine_shield_cast_hands`), never a `Landed` marker,
@@ -1031,7 +1044,7 @@ pub fn spawn_instant_cast_hands(
                 // onsets (`discipline_states.rs`).
                 && !super::discipline_states::discipline_hands_at_onset(cast.ability)
         })
-        .map(|(ending, cast)| (ending.caster, cast.ability));
+        .map(|(ending, cast, _)| (ending.caster, cast.ability));
     let marked = fired.iter().map(|signal| (signal.caster, signal.ability));
     let shifts_in = shifts
         .iter()
@@ -1812,6 +1825,8 @@ pub fn place_shadow_hands(
 /// Landed -> the launch (Holy re-flares its own glow; Nature swaps the loop
 /// pieces for the burst jet). Fizzled or Interrupted -> everything stops
 /// DEAD, immediately — the source has no interrupt visual and fires none.
+/// A marker that ended a loop is tagged [`CastHandLoopEnded`], so
+/// [`spawn_instant_cast_hands`] does not launch the same cast again.
 ///
 /// Runs in `FixedUpdate` after `CombatSystemPhase::CombatResolution` and
 /// BEFORE `consume_cast_ending_signals`: that consumer owns despawning the
@@ -1819,15 +1834,16 @@ pub fn place_shadow_hands(
 /// per rendered frame, so an Update-schedule consumer could miss a marker.
 pub fn consume_heal_cast_endings(
     mut commands: Commands,
-    signals: Query<&CastEnding>,
+    signals: Query<(Entity, &CastEnding)>,
     mut rigs: Query<(Entity, &mut HealCastHand, Option<&Children>)>,
     loop_pieces: Query<(), Or<(With<HealCastPiece>, With<HealCastLeaf>)>>,
 ) {
-    for ending in signals.iter() {
+    for (marker, ending) in signals.iter() {
         for (rig_entity, mut rig, children) in rigs.iter_mut() {
             if rig.caster != ending.caster || !matches!(rig.phase, HealCastPhase::Loop) {
                 continue;
             }
+            commands.entity(marker).try_insert(CastHandLoopEnded);
             match ending.kind {
                 CastEndingKind::Landed if rig.has_launch_flash => {
                     rig.phase = HealCastPhase::Flare {
