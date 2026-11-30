@@ -58,10 +58,10 @@ use arenasim::states::play_match::talent_mechanics::{TalentMechanic, TalentMecha
 use arenasim::states::play_match::talents::{Build, TalentDefinitions, TalentId};
 use arenasim::states::play_match::{
     animate_client_particles, animate_empowered_flashes, animate_sacrifice_triads,
-    animate_soul_link_columns, billboard_hunter_shots, place_demonology_landings, soul_link_forms,
-    spawn_demonology_landings, spawn_empowered_flashes, star_flash_texture,
-    unhold_demonology_particles, BodyHeldParticle, SacrificeOrb, SacrificeRibbon, SacrificeTriad,
-    SoulLinkColumn, SoulLinkRune,
+    animate_soul_link_columns, billboard_hunter_shots, hold_body_particles,
+    place_demonology_landings, soul_link_forms, spawn_demonology_landings, spawn_empowered_flashes,
+    star_flash_texture, unhold_body_particles, BodyHeldParticle, SacrificeOrb, SacrificeRibbon,
+    SacrificeTriad, SoulLinkColumn, SoulLinkRune,
 };
 
 // ── The bench, as literals ───────────────────────────────────────────────────
@@ -442,13 +442,14 @@ impl Harness {
         app.add_systems(
             Update,
             (
-                unhold_demonology_particles,
+                unhold_body_particles,
                 spawn_demonology_landings,
                 animate_soul_link_columns,
                 animate_sacrifice_triads,
                 animate_client_particles,
                 billboard_hunter_shots,
                 place_demonology_landings,
+                hold_body_particles,
             )
                 .chain(),
         );
@@ -2015,4 +2016,72 @@ fn the_column_and_the_triad_ride_the_drawn_body() {
             "frame {frame}: the triad at {at}, the drawn chest {chest}"
         );
     }
+}
+
+/// The sparks and motes are born at the Warlock's DRAWN body as it stands the
+/// frame each is born, and are world-space after: against a twin Warlock whose
+/// body never leaves its rest pose, running the same path, every spark and
+/// mote stands exactly as much higher as the drawn body stood off its rest
+/// pose on its birth frame — a bob that changes every frame, then the 1.5 yd
+/// lift — however far it has flown since.
+#[test]
+fn the_sparks_and_motes_are_born_at_the_drawn_body() {
+    let start = Vec3::new(1.0, COMBATANT_Y, -2.0);
+    let twin = |h: &mut Harness| {
+        let warlock = h.linked(start);
+        let body = add_body(&mut h.app, warlock, 0.0);
+        h.open_gates(true);
+        h.tick(1);
+        h.land(warlock, AuraLandingKind::SacrificeTriad);
+        (warlock, body)
+    };
+    let (mut lifted, mut flat) = (Harness::new(), Harness::new());
+    let (wl, bl) = twin(&mut lifted);
+    let (wf, bf) = twin(&mut flat);
+    let particles = |h: &mut Harness| -> Vec<(Entity, Vec3)> {
+        let world = h.app.world_mut();
+        let mut v: Vec<(Entity, Vec3)> = world
+            .query::<(Entity, &BodyHeldParticle, &ClientParticle)>()
+            .iter(world)
+            .filter(|(_, _, p)| p.age < p.life)
+            .map(|(e, b, _)| (e, b.at))
+            .collect();
+        v.sort_by_key(|(e, _)| *e);
+        v
+    };
+    let mut born: std::collections::HashMap<Entity, f32> = Default::default();
+    for frame in 0..60 {
+        let (run, lift) = bob_and_lift(frame, TICK_SECS);
+        let root = start + run;
+        for (h, w, b, y) in [(&mut lifted, wl, bl, lift), (&mut flat, wf, bf, 0.0)] {
+            h.move_to(w, root);
+            h.app
+                .world_mut()
+                .get_mut::<Transform>(b)
+                .unwrap()
+                .translation
+                .y = y;
+            h.tick(1);
+        }
+        let (a, b) = (particles(&mut lifted), particles(&mut flat));
+        assert_eq!(
+            a.iter().map(|(e, _)| *e).collect::<Vec<_>>(),
+            b.iter().map(|(e, _)| *e).collect::<Vec<_>>(),
+            "frame {frame}: the twins emit alike"
+        );
+        for ((e, at), (_, twin_at)) in a.iter().zip(&b) {
+            let birth = *born.entry(*e).or_insert(lift);
+            assert!(
+                (*at - *twin_at - Vec3::Y * birth).length() < 1e-4,
+                "frame {frame}: a particle {} above its twin, born {birth} off rest",
+                (*at - *twin_at).y
+            );
+        }
+    }
+    let lifted_births = born.values().filter(|o| **o > 1.0).count();
+    assert!(
+        lifted_births > 0 && lifted_births < born.len(),
+        "{lifted_births} of {} born lifted",
+        born.len()
+    );
 }

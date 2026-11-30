@@ -153,6 +153,104 @@ pub fn held_in(view: Option<HoldView>, at: Vec3, body: BodyCapsule) -> (Vec3, f3
     }
 }
 
+/// The hold of a whole rig: the one homothety about the eye that draws every
+/// piece truly at `pieces` in front of the body — the ratio that holds the
+/// deepest of them, applied to all. Returns where the rig truly at `origin`
+/// is drawn and that ratio, which the rig takes as its scale: its children,
+/// posed in its frame as they truly are, are then each drawn on their own
+/// view ray at the same ratio, so each covers the pixels it would have and
+/// sorts in front of the body, and the pieces keep their depth order among
+/// themselves. With no camera, or nothing deeper than the body's nearest
+/// point, the rig stands where it is at scale 1.
+///
+/// For a rig whose children are moved by another system (an ager writes a
+/// particle's local translation each frame), so a piece cannot be held one
+/// by one without losing its true position.
+pub fn held_whole(
+    view: Option<HoldView>,
+    origin: Vec3,
+    pieces: impl IntoIterator<Item = Vec3>,
+    body: BodyCapsule,
+) -> (Vec3, f32) {
+    let Some(v) = view else {
+        return (origin, 1.0);
+    };
+    let k = pieces
+        .into_iter()
+        .map(|at| v.held(at, body).1)
+        .fold(1.0f32, f32::min);
+    (v.eye + (origin - v.eye) * k, k)
+}
+
+/// A world-space particle drawn held in front of its unit's rendered body
+/// ([`hold_body_particles`]): `at` is where it truly is, which the particle
+/// ager (`animate_client_particles`) moves. [`unhold_body_particles`] puts
+/// it back there before the ager runs, and the hold draws it held after.
+///
+/// It is born from the unit's SIM root (`born_on`), which is all its emitter,
+/// in `Update`, can read: the rendered body has not been placed yet that
+/// frame (the gaits and the Cyclone lift are still to run). Its first hold
+/// moves it by however far the drawn body stands from that root that frame,
+/// so it is born at the body the player sees; after that it is world-space
+/// and the body leaves it behind.
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub struct BodyHeldParticle {
+    /// The unit whose body it is held in front of.
+    pub body: Entity,
+    /// Where it truly is.
+    pub at: Vec3,
+    /// The sim root it was born measured from, until its first hold has
+    /// moved it onto the drawn body.
+    pub born_on: Option<Vec3>,
+}
+
+impl BodyHeldParticle {
+    /// A particle born at `at`, measured from `unit`'s sim root `root`.
+    pub fn born(unit: Entity, at: Vec3, root: Vec3) -> Self {
+        BodyHeldParticle {
+            body: unit,
+            at,
+            born_on: Some(root),
+        }
+    }
+}
+
+/// `Update`, before the particle ager and before any emitter of held
+/// particles: put every held particle back where it truly is, so the ager
+/// moves its true position and never the drawn one.
+pub fn unhold_body_particles(mut particles: Query<(&BodyHeldParticle, &mut Transform)>) {
+    for (held, mut transform) in particles.iter_mut() {
+        transform.translation = held.at;
+    }
+}
+
+/// `BodyPlacement` (PostUpdate), after the particles age: move every newborn
+/// held particle onto its unit's drawn body (see [`BodyHeldParticle`]),
+/// record where each truly is, and draw it held in front of that rendered
+/// body, its size scaled by the hold's ratio so it keeps its pixels. A
+/// particle whose unit is gone is drawn where it truly is.
+pub fn hold_body_particles(
+    hold: BodyHold,
+    mut particles: Query<(&mut BodyHeldParticle, &mut Transform), HoldDisjoint>,
+) {
+    let view = hold.view();
+    for (mut held, mut transform) in particles.iter_mut() {
+        let body = hold.body(held.body);
+        if let Some(root) = held.born_on.take() {
+            if let Some(body) = body {
+                transform.translation += body.root - root;
+            }
+        }
+        held.at = transform.translation;
+        let Some(body) = body else {
+            continue;
+        };
+        let (drawn, k) = held_in(view, held.at, body.capsule());
+        transform.translation = drawn;
+        transform.scale *= k;
+    }
+}
+
 /// Where a unit at `unit` would stand for its RENDERED body to be where it is
 /// now: its root, moved by however far its `VisualBody` has left the body's
 /// rest pose (`rest_y`) — the walk bob, the fear bob, the swing step, the

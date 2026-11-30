@@ -107,6 +107,10 @@
 //! exists (the ruling: Wrath's form), so it is born when the absorb is raised
 //! and dies when it is used up, purged or runs out, or its bearer dies. The 30
 //! s buff that arms it has no state (`paladin_oneshots.rs` plays its cast).
+//! Its flares and sparks stand on the bearer's rendered body and are drawn
+//! held in front of it (the shared body hold, `body_hold.rs`), as the bench
+//! draws them over the body: a star on the far side of the card's centre
+//! would otherwise sort behind the blended body.
 //! It wears a gold outline like every shield here (AS-401, below), at PW:S's
 //! signed-off values in its own rim gold: the Paladin bench predates the sand
 //! work, and the client card is additive light.
@@ -2061,7 +2065,8 @@ const PWS_MIN_SCALE: f32 = 1e-4;
 /// PostUpdate (graphical-only), after every writer of a body's transform and
 /// before propagation: stand each card on its bearer's rendered body, turn it
 /// to the camera, and set its weight. Sacred Shield's sprites stand on its
-/// card, face the camera outright, and take their colour as well.
+/// card, held in front of the rendered body, face the camera outright, and
+/// take their colour as well.
 pub fn place_shield_cards(
     hold: BodyHold,
     rigs: Query<(&ShieldVisual, &Children)>,
@@ -2095,11 +2100,16 @@ pub fn place_shield_cards(
                 let pose = sacred_sprite_pose(rig, card.layer);
                 if let Some(pose) = pose {
                     let lift = shield_tuning(rig.kind).lift;
-                    tf.translation = body_centre + Vec3::Y * (lift - BODY_HALF_HEIGHT) + pose.at;
+                    let at = body_centre + Vec3::Y * (lift - BODY_HALF_HEIGHT) + pose.at;
+                    // Held in front of the body (the shared body hold): a
+                    // sprite on the far side of the card's centre would
+                    // otherwise sort behind the blended body.
+                    let (drawn, k) = cam.held(at, body.capsule());
+                    tf.translation = drawn;
                     tf.rotation = cam.rotation * Quat::from_rotation_z(pose.roll);
                     // The quad is 2 × 2: its scale is half its width.
-                    tf.scale = Vec3::new(pose.diameter / 2.0, pose.diameter / 2.0, 1.0)
-                        .max(Vec3::splat(PWS_MIN_SCALE));
+                    let half = pose.diameter / 2.0 * k;
+                    tf.scale = Vec3::new(half, half, 1.0).max(Vec3::splat(PWS_MIN_SCALE));
                 }
                 // A sprite off its window stays where it was, unlit.
                 if let Some(m) = materials.get(&material.0) {

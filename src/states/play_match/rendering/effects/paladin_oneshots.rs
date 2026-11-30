@@ -2,12 +2,12 @@ use bevy::pbr::NotShadowCaster;
 use bevy::prelude::*;
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, TAU};
 
+use super::body_hold::{held_whole, BodyHeldParticle, BodyHold, HoldDisjoint};
 use super::druid_heals::{body_point, keyed, keyed_color};
 use super::heal_cast::{flash_instant_hands, HealCastAssets};
 use super::hunter_shots::{draw, ClientEmitter, EmitterAssets, EmitterSprite};
 use super::repentance::{
-    REPENTANCE_HANDS, REPENTANCE_IMPACT_CAMERA_LIFT, REPENTANCE_IMPACT_LAYERS,
-    REPENTANCE_IMPACT_SECS, REPENTANCE_KNOBS,
+    REPENTANCE_HANDS, REPENTANCE_IMPACT_LAYERS, REPENTANCE_IMPACT_SECS, REPENTANCE_KNOBS,
 };
 use super::school_impact::IMPACT_PET_STATURE;
 use super::shield::disc_texture;
@@ -78,6 +78,18 @@ use crate::states::play_match::components::*;
 // applies them inline, with no cast state to flash from. Each named aura's
 // application is owned by its landing (`AuraApplyRoute::for_instance`), so
 // the generic band does not double it.
+//
+// **On the drawn body, in front of it.** The bench reads its victim's body
+// each frame and draws every piece and particle over it. Here each one-shot
+// stands on its unit's RENDERED body (the walk bob, the swing step, the
+// Cyclone lift), and its particles are born there (`body_hold.rs`). The body
+// is alpha-blended and writes no depth, and Bevy sorts translucent draws by
+// translation, so a piece or particle deeper than the body would be painted
+// over. So the whole rig is drawn held in front of the body (the one
+// homothety about the eye that holds its deepest piece, `held_whole`), and
+// each particle is held on its own ray (`hold_body_particles`): every piece
+// covers exactly the pixels it would, and draws over the body as the
+// bench's do — the ground discs included.
 //
 // Graphical-only: scatter is the shared deterministic hash (never
 // `game_rng`), nothing here writes sim state, and every system is registered
@@ -812,24 +824,6 @@ pub fn oneshot_layers(kind: PaladinOneShotKind) -> &'static [OneShotLayer] {
         PaladinOneShotKind::SacredShield => &SACRED_SHIELD_LAYERS,
         PaladinOneShotKind::SacredShieldBase => &[],
         PaladinOneShotKind::RepentanceImpact => &REPENTANCE_IMPACT_LAYERS,
-    }
-}
-
-/// How far toward the camera a one-shot's particles are born, yards: zero
-/// but for Repentance's impact, whose particles all stay inside the body
-/// capsule's reach and would be hidden by it (`repentance.rs`).
-pub fn oneshot_camera_lift(kind: PaladinOneShotKind) -> f32 {
-    match kind {
-        PaladinOneShotKind::RepentanceImpact => REPENTANCE_IMPACT_CAMERA_LIFT,
-        PaladinOneShotKind::DivineFavor
-        | PaladinOneShotKind::AuraMastery
-        | PaladinOneShotKind::SacrificeAlly
-        | PaladinOneShotKind::SacrificePaladin
-        | PaladinOneShotKind::Retribution
-        | PaladinOneShotKind::InfusionOfLight
-        | PaladinOneShotKind::ArtOfWar
-        | PaladinOneShotKind::SacredShield
-        | PaladinOneShotKind::SacredShieldBase => 0.0,
     }
 }
 
@@ -1661,10 +1655,16 @@ pub fn spawn_paladin_oneshots(
     }
 }
 
-/// Play every live one-shot: follow its unit's feet, emit each layer's
-/// particles over its windows, pose and fade its pieces, and retire it when
-/// its sequence has run (or as soon as its unit is gone). Runs before
-/// `animate_client_particles`, which ages what it emits.
+/// Play every live one-shot: emit each layer's particles over its windows,
+/// pose and fade its pieces, and retire it when its sequence has run (or as
+/// soon as its unit is gone). Runs before `animate_client_particles`, which
+/// ages what it emits. [`place_paladin_oneshots`] stands it on its unit's
+/// rendered body and turns its pieces.
+///
+/// The particles are world-space, born at the unit as its body is drawn this
+/// frame: measured here from its sim root (the rendered body is placed after
+/// this runs), and moved onto the drawn body by their first hold
+/// ([`BodyHeldParticle`]), which draws them in front of it after.
 #[allow(clippy::too_many_arguments)]
 pub fn update_paladin_oneshots(
     mut commands: Commands,
@@ -1673,42 +1673,16 @@ pub fn update_paladin_oneshots(
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut emitters: Local<Option<EmitterAssets>>,
-    mut rigs: Query<(
-        Entity,
-        &mut PaladinOneShot,
+    mut rigs: Query<(Entity, &mut PaladinOneShot, Option<&Children>)>,
+    mut pieces: Query<(
+        &PaladinOneShotPiece,
         &mut Transform,
-        Option<&Children>,
+        &MeshMaterial3d<StandardMaterial>,
     )>,
-    mut pieces: Query<
-        (
-            &PaladinOneShotPiece,
-            &mut Transform,
-            &MeshMaterial3d<StandardMaterial>,
-        ),
-        Without<PaladinOneShot>,
-    >,
-    units: Query<
-        &Transform,
-        (
-            With<Combatant>,
-            Without<PaladinOneShot>,
-            Without<PaladinOneShotPiece>,
-        ),
-    >,
-    camera: Query<
-        &Transform,
-        (
-            With<Camera3d>,
-            Without<PaladinOneShot>,
-            Without<PaladinOneShotPiece>,
-            Without<Combatant>,
-        ),
-    >,
+    units: Query<&Transform, (With<Combatant>, Without<PaladinOneShotPiece>)>,
 ) {
     let dt = time.delta_secs();
-    let cam_rotation = camera.iter().next().map(|c| c.rotation);
-    let cam_at = camera.iter().next().map(|c| c.translation);
-    for (entity, mut rig, mut transform, children) in rigs.iter_mut() {
+    for (entity, mut rig, children) in rigs.iter_mut() {
         let Ok(unit) = units.get(rig.bearer) else {
             commands.entity(entity).despawn();
             continue;
@@ -1720,7 +1694,6 @@ pub fn update_paladin_oneshots(
             continue;
         }
         let s = stature(rig.is_pet);
-        transform.translation = body_point(0.0, unit.translation, rig.is_pet);
 
         // The particles: world-space, born at the unit as it stands now.
         let knobs = oneshot_knobs(rig.kind);
@@ -1733,13 +1706,7 @@ pub fn update_paladin_oneshots(
             let e = &layer.emitter;
             let palette = assets.palette(&mut materials, e);
             let quad = assets.quad();
-            let mut anchor = body_point(layer.height, unit.translation, rig.is_pet);
-            // Brought along the line of sight toward the camera, so a
-            // particle the body would hide stands in front of it where the
-            // camera sees it.
-            if let Some(cam_at) = cam_at {
-                anchor += (cam_at - anchor).normalize_or_zero() * oneshot_camera_lift(rig.kind) * s;
-            }
+            let anchor = body_point(layer.height, unit.translation, rig.is_pet);
             while rig.carry[i] >= 1.0 {
                 rig.carry[i] -= 1.0;
                 let seed = entity
@@ -1758,6 +1725,7 @@ pub fn update_paladin_oneshots(
                     _ => ParticleFacing::Camera,
                 };
                 let size = e.size.scaled(s);
+                let at = anchor + offset * s;
                 let mut particle = commands.spawn((
                     ClientParticle {
                         age: 0.0,
@@ -1773,9 +1741,10 @@ pub fn update_paladin_oneshots(
                     },
                     Mesh3d(quad.clone()),
                     MeshMaterial3d(palette[0].clone()),
-                    Transform::from_translation(anchor + offset * s).with_scale(size.birth_scale()),
+                    Transform::from_translation(at).with_scale(size.birth_scale()),
                     NotShadowCaster,
                     PlayMatchEntity,
+                    BodyHeldParticle::born(rig.bearer, at, unit.translation),
                 ));
                 if layer.drag > 0.0 {
                     particle.insert(ParticleDrag {
@@ -1785,7 +1754,8 @@ pub fn update_paladin_oneshots(
             }
         }
 
-        // The pieces: posed on the one-shot's own clock, at its knobs.
+        // The pieces: posed on the one-shot's own clock, at its knobs, in
+        // the rig's frame; turned to the camera by the placement.
         for child in children.into_iter().flat_map(|c| c.iter()) {
             let Ok((piece, mut part, material)) = pieces.get_mut(child) else {
                 continue;
@@ -1799,12 +1769,51 @@ pub fn update_paladin_oneshots(
                 _ => size.extend(1.0),
             }
             .max(Vec3::splat(1e-3));
-            part.rotation = piece_rotation(pose.facing, transform.rotation, cam_rotation);
             if let Some(material) = materials.get_mut(&material.0) {
                 material.base_color = Color::srgb_u8(pose.rgb[0], pose.rgb[1], pose.rgb[2])
                     .with_alpha((pose.alpha * k.opacity).clamp(0.0, 1.0));
             }
         }
+    }
+}
+
+/// `BodyPlacement` (PostUpdate): stand each one-shot at its unit's rendered
+/// feet, turn its pieces as their facings ask for this frame's camera, and
+/// draw the whole rig held in front of that rendered body ([`held_whole`]):
+/// the bench draws every piece over the body, ground discs included, and
+/// here a piece deeper than the blended body would sort behind it.
+#[allow(clippy::type_complexity)]
+pub fn place_paladin_oneshots(
+    hold: BodyHold,
+    mut rigs: Query<
+        (&PaladinOneShot, &mut Transform, Option<&Children>),
+        (Without<PaladinOneShotPiece>, HoldDisjoint),
+    >,
+    mut pieces: Query<
+        (&PaladinOneShotPiece, &mut Transform),
+        (Without<PaladinOneShot>, HoldDisjoint),
+    >,
+) {
+    let view = hold.view();
+    let camera = view.map(|v| v.rotation);
+    for (rig, mut transform, children) in rigs.iter_mut() {
+        let Some(body) = hold.body(rig.bearer) else {
+            continue;
+        };
+        let feet = body.point(0.0);
+        let mut truly: Vec<Vec3> = Vec::new();
+        for child in children.into_iter().flat_map(|c| c.iter()) {
+            let Ok((piece, mut part)) = pieces.get_mut(child) else {
+                continue;
+            };
+            let k = oneshot_knobs(piece_kind(piece.role));
+            let pose = piece_pose(piece.role, rig.age / k.duration);
+            part.rotation = piece_rotation(pose.facing, transform.rotation, camera);
+            truly.push(feet + transform.rotation * part.translation);
+        }
+        let (drawn, k) = held_whole(view, feet, truly, body.capsule());
+        transform.translation = drawn;
+        transform.scale = Vec3::splat(k);
     }
 }
 
@@ -1865,15 +1874,7 @@ mod tests {
     const UP: OneShotLaunch = OneShotLaunch::Vertical { speed_var: 0.0 };
 
     #[test]
-    fn only_repentances_impact_is_lifted_toward_the_camera() {
-        for kind in PaladinOneShotKind::ALL {
-            let want = if kind == PaladinOneShotKind::RepentanceImpact {
-                REPENTANCE_IMPACT_CAMERA_LIFT
-            } else {
-                0.0
-            };
-            assert_eq!(oneshot_camera_lift(kind), want, "{kind:?}");
-        }
+    fn repentances_impact_is_two_emitter_layers_and_no_pieces() {
         assert_eq!(
             oneshot_layers(PaladinOneShotKind::RepentanceImpact).len(),
             2,

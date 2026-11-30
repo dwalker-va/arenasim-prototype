@@ -9,11 +9,18 @@
 //! feet, the chest, above the head), which pieces face the camera and which
 //! lie flat, how far the Retribution arrows point and which way, how the Art
 //! of War ring opens, and when each one-shot retires. The tables' numbers are
-//! pinned against the bench in the module's own tests.
+//! pinned against the bench in the module's own tests. With a camera each rig
+//! is drawn held in front of its unit's rendered body (`body_hold.rs`): the
+//! geometry probes read where each piece truly is by undoing the hold, and
+//! the burial probes check the hold itself, on a unit that runs, bobs and is
+//! lifted, through `tests/common/drawn_body.rs`.
 //!
 //! Runs on `MinimalPlugins` + `AssetPlugin` + `TransformPlugin` — no window,
 //! no GPU. The systems run in the order `states/mod.rs` registers them.
 
+mod common;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::f32::consts::{FRAC_PI_2, TAU};
 use std::time::Duration;
 
@@ -30,17 +37,22 @@ use arenasim::states::play_match::components::{
     AURA_MASTERY_AURA, BLESSING_OF_SACRIFICE_AURA, DIVINE_FAVOR_AURA, INFUSION_OF_LIGHT_AURA,
     RETRIBUTION_AURA_NAME,
 };
+use arenasim::states::play_match::components::{Pet, PetType};
 use arenasim::states::play_match::{
     animate_client_particles, billboard_hunter_shots, consume_cast_ending_signals,
-    holy_instant_flash_alpha, oneshot_secs, spawn_instant_cast_hands, spawn_paladin_oneshots,
-    update_heal_cast_glows, update_paladin_oneshots, AURA_MASTERY_SECS, HOLY_INSTANT_FLASH_SECS,
-    RETRIBUTION_AURA_SECS,
+    hold_body_particles, holy_instant_flash_alpha, oneshot_pieces, oneshot_secs,
+    place_paladin_oneshots, spawn_instant_cast_hands, spawn_paladin_oneshots,
+    unhold_body_particles, update_heal_cast_glows, update_paladin_oneshots, BodyHeldParticle,
+    AURA_MASTERY_SECS, HOLY_INSTANT_FLASH_SECS, RETRIBUTION_AURA_SECS,
 };
 use arenasim::states::play_match::{
     blob_texture, heal_cast_glow_color, heal_cast_wisp_color, oneshot_glow_texture,
     oneshot_glyph_texture, oneshot_ground_texture, oneshot_ring_texture, star_flash_texture,
 };
 use arenasim::CharacterClass;
+use common::drawn_body::{
+    assert_held, cameras, drawn_centre, drawn_point, gait, COMBATANT_Y, PET_BODY_Y, PET_SIM_Y,
+};
 
 const TICK: Duration = Duration::from_millis(16);
 const DT: f32 = 0.016;
@@ -51,6 +63,11 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
+        Self::at_frame(TICK)
+    }
+
+    /// The harness at `frame` a frame.
+    fn at_frame(frame: Duration) -> Self {
         let mut app = App::new();
         app.add_plugins((
             MinimalPlugins,
@@ -60,11 +77,14 @@ impl Harness {
         app.init_asset::<Mesh>();
         app.init_asset::<StandardMaterial>();
         app.init_asset::<Image>();
-        app.insert_resource(TimeUpdateStrategy::ManualDuration(TICK));
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(frame));
         app.insert_resource(AbilityDefinitions::default());
+        // As `states/mod.rs` orders them, then the `BodyPlacement` pass
+        // (PostUpdate in the client).
         app.add_systems(
             Update,
             (
+                unhold_body_particles,
                 spawn_instant_cast_hands,
                 consume_cast_ending_signals,
                 spawn_paladin_oneshots,
@@ -72,6 +92,8 @@ impl Harness {
                 update_heal_cast_glows,
                 animate_client_particles,
                 billboard_hunter_shots,
+                place_paladin_oneshots,
+                hold_body_particles,
             )
                 .chain(),
         );
@@ -116,31 +138,63 @@ impl Harness {
         self.tick((secs / DT).ceil() as u32);
     }
 
+    /// The camera, as the hold reads it.
+    fn cam(&mut self) -> Option<Transform> {
+        let mut q = self
+            .app
+            .world_mut()
+            .query_filtered::<&Transform, With<Camera3d>>();
+        q.iter(self.app.world()).next().copied()
+    }
+
+    /// Where a rig, drawn held whole in front of its unit's body (a
+    /// homothety about the eye), truly stands: the hold undone. The burial
+    /// probes check the hold itself.
+    fn rig_truly(&mut self, g: &GlobalTransform) -> Vec3 {
+        match self.cam() {
+            Some(cam) => cam.translation + (g.translation() - cam.translation) / g.scale().x,
+            None => g.translation(),
+        }
+    }
+
     fn rigs(&mut self) -> Vec<(PaladinOneShotKind, Entity, Vec3)> {
         let mut q = self
             .app
             .world_mut()
             .query::<(&PaladinOneShot, &GlobalTransform)>();
-        q.iter(self.app.world())
-            .map(|(r, g)| (r.kind, r.bearer, g.translation()))
+        let rows: Vec<_> = q
+            .iter(self.app.world())
+            .map(|(r, g)| (r.kind, r.bearer, *g))
+            .collect();
+        rows.into_iter()
+            .map(|(kind, bearer, g)| (kind, bearer, self.rig_truly(&g)))
             .collect()
     }
 
+    /// Every piece: its role, where it truly is (its rig's hold undone; the
+    /// rig is never turned) and its alpha.
     fn pieces(&mut self) -> Vec<(OneShotPieceRole, GlobalTransform, f32)> {
         let mut q = self.app.world_mut().query::<(
             &PaladinOneShotPiece,
-            &GlobalTransform,
+            &Transform,
+            &ChildOf,
             &MeshMaterial3d<StandardMaterial>,
         )>();
         let rows: Vec<_> = q
             .iter(self.app.world())
-            .map(|(p, g, m)| (p.role, *g, m.0.clone()))
+            .map(|(p, t, parent, m)| (p.role, *t, parent.parent(), m.0.clone()))
             .collect();
-        let materials = self.app.world().resource::<Assets<StandardMaterial>>();
         rows.into_iter()
-            .map(|(role, g, m)| {
+            .map(|(role, local, rig, m)| {
+                let g = *self.app.world().get::<GlobalTransform>(rig).unwrap();
+                let origin = self.rig_truly(&g);
+                let truly = GlobalTransform::from(Transform {
+                    translation: origin + local.translation,
+                    ..local
+                });
+                let materials = self.app.world().resource::<Assets<StandardMaterial>>();
                 let alpha = materials.get(&m).map_or(0.0, |m| m.base_color.alpha());
-                (role, g, alpha)
+                (role, truly, alpha)
             })
             .collect()
     }
@@ -184,13 +238,15 @@ impl Harness {
             .collect()
     }
 
+    /// Every particle: where it truly is (drawn held in front of the body
+    /// with a camera) and its velocity.
     fn particles(&mut self) -> Vec<(Vec3, Vec3)> {
         let mut q = self
             .app
             .world_mut()
-            .query::<(&ClientParticle, &Transform)>();
+            .query::<(&ClientParticle, &BodyHeldParticle)>();
         q.iter(self.app.world())
-            .map(|(p, t)| (t.translation, p.velocity))
+            .map(|(p, held)| (held.at, p.velocity))
             .collect()
     }
 
@@ -861,4 +917,484 @@ fn the_instant_holy_flash_wears_the_holy_colours() {
         wisps.iter().all(|w| *w == glows[0]),
         "Holy wisps are ribbon-blur glows"
     );
+}
+
+// ── on the drawn body, in front of it ───────────────────────────────────────
+
+/// Every Paladin landing, each played on the unit itself as its own caster
+/// (so Sacred Shield plays both its ends on it); Blessing of Sacrifice's
+/// Paladin end is landed apart, from the unit onto a teammate.
+const LANDINGS: [AuraLandingKind; 8] = [
+    AuraLandingKind::DivineFavorBurst,
+    AuraLandingKind::AuraMasteryWard,
+    AuraLandingKind::SacrificeShell,
+    AuraLandingKind::RetributionDisc,
+    AuraLandingKind::InfusionHalo,
+    AuraLandingKind::ArtOfWarRing,
+    AuraLandingKind::SacredShieldDisc,
+    AuraLandingKind::RepentanceImpact,
+];
+
+/// A Paladin — or a pet — at its start, its drawn body a `VisualBody` child
+/// at its rest pose: the unit, its body, its start.
+fn bearer(h: &mut Harness, pet: bool) -> (Entity, Entity, Vec3) {
+    let (start, rest) = if pet {
+        (Vec3::new(1.0, PET_SIM_Y, -2.0), PET_BODY_Y)
+    } else {
+        (Vec3::new(1.0, COMBATANT_Y, -2.0), 0.0)
+    };
+    let world = h.app.world_mut();
+    let unit = world
+        .spawn((
+            Combatant::new(1, 0, CharacterClass::Paladin),
+            Transform::from_translation(start),
+        ))
+        .id();
+    if pet {
+        world.entity_mut(unit).insert(Pet {
+            owner: Entity::PLACEHOLDER,
+            pet_type: PetType::Boar,
+        });
+    }
+    let body = world
+        .spawn((
+            VisualBody { rest_y: rest },
+            Transform::from_xyz(0.0, rest, 0.0),
+        ))
+        .id();
+    world.entity_mut(unit).add_child(body);
+    (unit, body, start)
+}
+
+fn pose(h: &mut Harness, unit: Entity, body: Entity, root: Vec3, offset: f32, pet: bool) {
+    let rest = if pet { PET_BODY_Y } else { 0.0 };
+    let world = h.app.world_mut();
+    world.get_mut::<Transform>(unit).unwrap().translation = root;
+    world.get_mut::<Transform>(body).unwrap().translation.y = rest + offset;
+}
+
+/// What is drawn on `unit`: every rig (its kind and world transform), and
+/// every piece and live particle (its entity, what it is, and its world
+/// transform).
+#[allow(clippy::type_complexity)]
+fn drawn(
+    h: &mut Harness,
+    unit: Entity,
+) -> (
+    Vec<(Entity, PaladinOneShotKind, GlobalTransform)>,
+    Vec<(Entity, String, GlobalTransform)>,
+) {
+    let world = h.app.world_mut();
+    let mut q = world.query::<(Entity, &PaladinOneShot, &GlobalTransform)>();
+    let rigs: Vec<(Entity, PaladinOneShotKind, GlobalTransform)> = q
+        .iter(world)
+        .filter(|(_, r, _)| r.bearer == unit)
+        .map(|(e, r, g)| (e, r.kind, *g))
+        .collect();
+    let mut pieces: Vec<(Entity, String, GlobalTransform)> = Vec::new();
+    let mut q = world.query::<(Entity, &PaladinOneShotPiece, &ChildOf, &GlobalTransform)>();
+    for (e, p, parent, g) in q.iter(world) {
+        if rigs.iter().any(|(r, ..)| *r == parent.parent()) {
+            pieces.push((e, format!("{:?}", p.role), *g));
+        }
+    }
+    let mut q = world.query::<(Entity, &ClientParticle, &BodyHeldParticle, &GlobalTransform)>();
+    for (e, p, held, g) in q.iter(world) {
+        if p.age < p.life && held.body == unit {
+            pieces.push((e, "particle".to_string(), *g));
+        }
+    }
+    (rigs, pieces)
+}
+
+/// Every one-shot on a unit that runs at real-play speed, bobs on its gait
+/// and is lifted 1.5 yd as a Cyclone lifts one, a combatant and a pet, at 8,
+/// 16 and 33 ms frames, from the match camera and the near low one. Every
+/// frame, against twins with no camera (which hold nothing):
+///
+/// - each rig stands at the unit's DRAWN feet this frame;
+/// - each particle is born at the drawn body as it stands that frame: against
+///   a twin whose body never leaves its rest pose it is that frame's offset
+///   higher, and stays so as it flies;
+/// - each piece and particle is drawn on its own view ray from where it truly
+///   is, at least the clearance in front of the drawn body's nearest point,
+///   scaled by its depth ratio — ground discs included.
+#[test]
+fn every_oneshot_rides_the_drawn_body_and_is_drawn_in_front_of_it() {
+    let mut checked: BTreeMap<String, usize> = BTreeMap::new();
+    let mut moved: BTreeMap<String, usize> = BTreeMap::new();
+    let mut kinds: BTreeSet<String> = BTreeSet::new();
+    let mut births = 0;
+    for frame in [8u64, 16, 33].map(Duration::from_millis) {
+        let dt = frame.as_secs_f32();
+        for pet in [false, true] {
+            let start = bearer(&mut Harness::new(), pet).2;
+            for cam in cameras(start) {
+                let mut held = Harness::at_frame(frame);
+                let mut truly = Harness::at_frame(frame);
+                let mut flat = Harness::at_frame(frame);
+                let (uh, bh, _) = bearer(&mut held, pet);
+                let (ut, bt, _) = bearer(&mut truly, pet);
+                let (uf, bf, _) = bearer(&mut flat, pet);
+                // A teammate, standing still, for Blessing of Sacrifice.
+                let ally = Vec3::new(-5.0, COMBATANT_Y, 3.0);
+                let ah = held.unit(CharacterClass::Mage, ally);
+                let at = truly.unit(CharacterClass::Mage, ally);
+                let af = flat.unit(CharacterClass::Mage, ally);
+                held.app.world_mut().spawn((Camera3d::default(), cam));
+                // The twins allocate the same entities, and hold nothing.
+                truly.app.world_mut().spawn_empty();
+                flat.app.world_mut().spawn_empty();
+                let land = (0.3 / dt).ceil() as u32;
+                let mut born: HashMap<Entity, f32> = HashMap::new();
+                for f in 0..((2.4 / dt) as u32) {
+                    if f == land {
+                        for kind in LANDINGS {
+                            held.land(uh, kind, Some(uh));
+                            truly.land(ut, kind, Some(ut));
+                            flat.land(uf, kind, Some(uf));
+                        }
+                        let sacrifice = AuraLandingKind::SacrificeShell;
+                        held.land(ah, sacrifice, Some(uh));
+                        truly.land(at, sacrifice, Some(ut));
+                        flat.land(af, sacrifice, Some(uf));
+                    }
+                    let (root, offset) = gait(start, f, dt);
+                    pose(&mut held, uh, bh, root, offset, pet);
+                    pose(&mut truly, ut, bt, root, offset, pet);
+                    pose(&mut flat, uf, bf, root, 0.0, pet);
+                    held.tick(1);
+                    truly.tick(1);
+                    flat.tick(1);
+                    let label = format!(
+                        "{} ms pet {pet} cam {} frame {f}",
+                        frame.as_millis(),
+                        cam.translation
+                    );
+                    let (held_rigs, held_pieces) = drawn(&mut held, uh);
+                    let (true_rigs, true_pieces) = drawn(&mut truly, ut);
+                    let (_, flat_pieces) = drawn(&mut flat, uf);
+                    let feet = drawn_point(root, offset, 0.0, pet);
+                    assert_eq!(held_rigs.len(), true_rigs.len(), "{label}");
+                    for (_, kind, g) in &true_rigs {
+                        kinds.insert(format!("{kind:?}"));
+                        assert!(
+                            g.translation().distance(feet) < 1e-4,
+                            "{label}: {kind:?} at {}, the drawn feet {feet}",
+                            g.translation()
+                        );
+                    }
+                    let truth: HashMap<Entity, GlobalTransform> =
+                        true_pieces.iter().map(|(e, _, g)| (*e, *g)).collect();
+                    let flats: HashMap<Entity, GlobalTransform> =
+                        flat_pieces.iter().map(|(e, _, g)| (*e, *g)).collect();
+                    assert_eq!(held_pieces.len(), truth.len(), "{label}");
+                    let centre = drawn_centre(root, offset, pet);
+                    for (e, what, g) in held_pieces {
+                        let t = truth[&e];
+                        if what == "particle" {
+                            let birth = *born.entry(e).or_insert_with(|| {
+                                births += 1;
+                                offset
+                            });
+                            let twin = flats[&e].translation();
+                            assert!(
+                                (t.translation() - twin - Vec3::Y * birth).length() < 1e-4,
+                                "{label}: a particle {} above its twin, born {birth} off rest",
+                                (t.translation() - twin).y
+                            );
+                        }
+                        let k = g.scale().x / t.scale().x;
+                        let label = format!("{label}: {what}");
+                        if assert_held(
+                            &label,
+                            &cam,
+                            t.translation(),
+                            g.translation(),
+                            k,
+                            centre,
+                            pet,
+                        ) {
+                            *moved.entry(what.clone()).or_default() += 1;
+                        }
+                        *checked.entry(what).or_default() += 1;
+                    }
+                }
+            }
+        }
+    }
+    let want: BTreeSet<String> = PaladinOneShotKind::ALL
+        .iter()
+        .map(|k| format!("{k:?}"))
+        .collect();
+    assert_eq!(kinds, want, "every one-shot played");
+    // Every piece of every one-shot, and their particles, was drawn, and
+    // each was held in front of the body.
+    let every: BTreeSet<String> = PaladinOneShotKind::ALL
+        .iter()
+        .flat_map(|k| oneshot_pieces(*k))
+        .map(|r| format!("{r:?}"))
+        .chain(["particle".to_string()])
+        .collect();
+    assert_eq!(checked.keys().cloned().collect::<BTreeSet<_>>(), every);
+    assert_eq!(moved.keys().cloned().collect::<BTreeSet<_>>(), every);
+    assert!(births > 0);
+}
+
+/// Every live world-space particle of every one-shot, `(entity, the unit its
+/// hold names, if any, where it truly is)`: read off `ClientParticle` alone,
+/// so a particle held on nobody, or on the wrong unit, is still seen.
+fn every_particle(h: &mut Harness) -> Vec<(Entity, Option<Entity>, Vec3)> {
+    let world = h.app.world_mut();
+    let mut q = world.query::<(
+        Entity,
+        &ClientParticle,
+        Option<&BodyHeldParticle>,
+        &GlobalTransform,
+    )>();
+    q.iter(world)
+        .filter(|(_, p, _, _)| !p.owned && p.age < p.life)
+        .map(|(e, _, held, g)| {
+            (
+                e,
+                held.map(|b| b.body),
+                held.map_or(g.translation(), |b| b.at),
+            )
+        })
+        .collect()
+}
+
+/// Each one-shot that emits holds every particle it emits on the unit it plays
+/// on. Every Paladin landing is played on a unit that runs, bobs and is lifted,
+/// a combatant and a pet, with a teammate standing still for the landings that
+/// play at both ends; every live unowned client particle is held on the unit
+/// it was born at (the nearer of the two at its birth, which stand 9 yd and
+/// more apart), and every one-shot kind that emits held at least one, in front
+/// of its unit's body for the match camera.
+#[test]
+fn every_oneshot_particle_is_held_on_the_unit_it_was_emitted_on() {
+    // (landing, its target is the teammate, the kinds it plays on the unit,
+    // the kinds it plays on the teammate) — the one-shots that emit.
+    use PaladinOneShotKind as K;
+    let runs: [(AuraLandingKind, bool, &[K], &[K]); 7] = [
+        (
+            AuraLandingKind::DivineFavorBurst,
+            false,
+            &[K::DivineFavor],
+            &[],
+        ),
+        (
+            AuraLandingKind::AuraMasteryWard,
+            false,
+            &[K::AuraMastery],
+            &[],
+        ),
+        (
+            AuraLandingKind::SacrificeShell,
+            true,
+            &[K::SacrificePaladin],
+            &[K::SacrificeAlly],
+        ),
+        (
+            AuraLandingKind::InfusionHalo,
+            false,
+            &[K::InfusionOfLight],
+            &[],
+        ),
+        (AuraLandingKind::ArtOfWarRing, false, &[K::ArtOfWar], &[]),
+        (
+            AuraLandingKind::SacredShieldDisc,
+            true,
+            &[],
+            &[K::SacredShield],
+        ),
+        (
+            AuraLandingKind::RepentanceImpact,
+            false,
+            &[K::RepentanceImpact],
+            &[],
+        ),
+    ];
+    let mut emitted: BTreeMap<String, usize> = BTreeMap::new();
+    let mut held_in_front: BTreeSet<String> = BTreeSet::new();
+    for pet in [false, true] {
+        for (landing, onto_ally, on_unit, on_ally) in runs {
+            let mut h = Harness::new();
+            let (unit, body, start) = bearer(&mut h, pet);
+            let ally_at = Vec3::new(-8.0, COMBATANT_Y, 6.0);
+            let ally = h.unit(CharacterClass::Mage, ally_at);
+            let cam = cameras(start)[0];
+            h.app.world_mut().spawn((Camera3d::default(), cam));
+            let (target, caster) = if onto_ally {
+                (ally, unit)
+            } else {
+                (unit, unit)
+            };
+            h.land(target, landing, Some(caster));
+            let mut born: HashMap<Entity, Entity> = HashMap::new();
+            for f in 0..((2.2 / DT) as u32) {
+                let (root, offset) = gait(start, f, DT);
+                pose(&mut h, unit, body, root, offset, pet);
+                h.tick(1);
+                let centre = drawn_centre(root, offset, pet);
+                let rows = every_particle(&mut h);
+                for (e, held_on, truly) in rows {
+                    // Its emitter: the unit it was born nearer.
+                    let emitter = *born.entry(e).or_insert_with(|| {
+                        let (to_unit, to_ally) = (truly.distance(centre), truly.distance(ally_at));
+                        assert!(
+                            to_unit.min(to_ally) < 3.0,
+                            "{landing:?} pet {pet}: a particle born {to_unit} from the unit, {to_ally} from the teammate"
+                        );
+                        if to_unit < to_ally {
+                            unit
+                        } else {
+                            ally
+                        }
+                    });
+                    assert_eq!(
+                        held_on,
+                        Some(emitter),
+                        "{landing:?} pet {pet} frame {f}: a particle emitted on {emitter:?} is held on {held_on:?}"
+                    );
+                    let kinds = if emitter == unit { on_unit } else { on_ally };
+                    assert_eq!(kinds.len(), 1, "{landing:?}: an unexpected emitter");
+                    let kind = format!("{:?}", kinds[0]);
+                    *emitted.entry(kind.clone()).or_default() += 1;
+                    if emitter == unit {
+                        let drawn = h
+                            .app
+                            .world()
+                            .get::<GlobalTransform>(e)
+                            .unwrap()
+                            .translation();
+                        if drawn.distance(truly) > 1e-3 {
+                            held_in_front.insert(kind);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let every: BTreeSet<String> = [
+        K::DivineFavor,
+        K::AuraMastery,
+        K::SacrificeAlly,
+        K::SacrificePaladin,
+        K::InfusionOfLight,
+        K::ArtOfWar,
+        K::SacredShield,
+        K::RepentanceImpact,
+    ]
+    .iter()
+    .map(|k| format!("{k:?}"))
+    .collect();
+    assert_eq!(
+        emitted.keys().cloned().collect::<BTreeSet<_>>(),
+        every,
+        "every one-shot that emits"
+    );
+    let on_the_unit: BTreeSet<String> = every
+        .iter()
+        .filter(|k| !matches!(k.as_str(), "SacrificeAlly" | "SacredShield"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        held_in_front, on_the_unit,
+        "every one-shot on the moving unit was held in front"
+    );
+}
+
+/// A unit despawned mid-flight leaves its particles flying on: from the frame
+/// it is gone, every particle it had emitted is drawn exactly where it truly
+/// is, at its true size, frame after frame — against a twin with no camera,
+/// which holds nothing, and whose unit stays. None vanishes early, and before
+/// the despawn some were held in front of the body.
+#[test]
+fn a_despawned_units_particles_keep_their_true_path_and_size() {
+    for pet in [false, true] {
+        let mut held = Harness::new();
+        let mut twin = Harness::new();
+        let (uh, bh, start) = bearer(&mut held, pet);
+        let (ut, bt, _) = bearer(&mut twin, pet);
+        held.app
+            .world_mut()
+            .spawn((Camera3d::default(), cameras(start)[1]));
+        twin.app.world_mut().spawn_empty();
+        for kind in LANDINGS {
+            held.land(uh, kind, Some(uh));
+            twin.land(ut, kind, Some(ut));
+        }
+        let gone_at = (0.3 / DT) as u32;
+        let mut flying: Vec<Entity> = Vec::new();
+        let (mut held_before, mut checked_after) = (0, 0);
+        for f in 0..((1.2 / DT) as u32) {
+            if f == gone_at {
+                held.app.world_mut().entity_mut(uh).despawn();
+                flying = every_particle(&mut held)
+                    .into_iter()
+                    .map(|(e, ..)| e)
+                    .collect();
+                assert!(
+                    !flying.is_empty(),
+                    "pet {pet}: nothing in flight at the despawn"
+                );
+            }
+            if f < gone_at {
+                let (root, offset) = gait(start, f, DT);
+                pose(&mut held, uh, bh, root, offset, pet);
+                pose(&mut twin, ut, bt, root, offset, pet);
+            }
+            held.tick(1);
+            twin.tick(1);
+            if f < gone_at {
+                for (e, _, truly) in every_particle(&mut held) {
+                    let drawn = held
+                        .app
+                        .world()
+                        .get::<GlobalTransform>(e)
+                        .unwrap()
+                        .translation();
+                    held_before += usize::from(drawn.distance(truly) > 1e-3);
+                }
+                continue;
+            }
+            for e in &flying {
+                let alive = |h: &Harness| {
+                    h.app
+                        .world()
+                        .get::<ClientParticle>(*e)
+                        .is_some_and(|p| p.age < p.life)
+                };
+                assert_eq!(
+                    alive(&held),
+                    alive(&twin),
+                    "pet {pet} frame {f}: a particle's life ended apart from its twin's"
+                );
+                if !alive(&held) {
+                    continue;
+                }
+                let g = held.app.world().get::<GlobalTransform>(*e).unwrap();
+                let t = twin.app.world().get::<GlobalTransform>(*e).unwrap();
+                assert!(
+                    g.translation().distance(t.translation()) < 1e-4,
+                    "pet {pet} frame {f}: drawn at {}, truly at {}",
+                    g.translation(),
+                    t.translation()
+                );
+                assert!(
+                    (g.scale() - t.scale()).length() < 1e-5,
+                    "pet {pet} frame {f}: size {} against its true {}",
+                    g.scale(),
+                    t.scale()
+                );
+                checked_after += 1;
+            }
+        }
+        assert!(
+            held_before > 0,
+            "pet {pet}: nothing was held before the despawn"
+        );
+        assert!(checked_after > 0, "pet {pet}: nothing flew on after it");
+    }
 }

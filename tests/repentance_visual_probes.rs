@@ -10,13 +10,19 @@
 //! through `update_auras`, and a killing blow (which leaves the aura on the
 //! corpse). WORLD geometry is asserted through `GlobalTransform`, the camera
 //! facing under cameras turned to several bearings, and what each piece is
-//! drawn with by reading its material back.
+//! drawn with by reading its material back. With a camera every piece is
+//! drawn held in front of the victim's rendered body (`body_hold.rs`): the
+//! geometry probes read where each piece truly is by undoing that hold, and
+//! the burial probes check the hold itself, on a victim that runs, bobs and
+//! is lifted, through `tests/common/drawn_body.rs`.
 //!
 //! Runs on `MinimalPlugins` + `AssetPlugin` + `TransformPlugin` — no window,
 //! no GPU. The visual systems run in the order `states/mod.rs` registers
 //! them, after the sim systems that land and end the aura.
 
-use std::f32::consts::{FRAC_PI_2, TAU};
+mod common;
+
+use std::f32::consts::TAU;
 use std::time::Duration;
 
 use bevy::prelude::*;
@@ -30,18 +36,23 @@ use arenasim::states::play_match::components::{
     ActiveAuras, ArenaDampening, AuraApplyOwner, AuraApplyRoute, AuraLandingKind, AuraPending,
     AuraType, CameraController, ClientParticle, Combatant, DamageTakenThisFrame, DispelPending,
     DispelScope, GameRng, HealCastHand, HealCastKind, IceBlockVisual, PaladinOneShot,
-    PaladinOneShotKind, RepentanceStar, RepentanceSwirl, VisualBody, FREEZING_TRAP_AURA,
-    REPENTANCE_AURA,
+    PaladinOneShotKind, Pet, PetType, RepentanceStar, RepentanceSwirl, VisualBody,
+    FREEZING_TRAP_AURA, REPENTANCE_AURA,
 };
 use arenasim::states::play_match::effects::process_dispels;
 use arenasim::states::play_match::traps::freezing_trap_aura;
 use arenasim::states::play_match::{
     animate_client_particles, billboard_hunter_shots, cleanup_ice_blocks,
-    consume_cast_ending_signals, oneshot_secs, spawn_instant_cast_hands, spawn_paladin_oneshots,
-    star_flash_texture, update_heal_cast_glows, update_paladin_oneshots, update_repentance_swirls,
-    REPENTANCE_IMPACT_BODY_REACH, STAR_ORBIT_RADII,
+    consume_cast_ending_signals, hold_body_particles, oneshot_secs, place_paladin_oneshots,
+    place_repentance_swirls, spawn_instant_cast_hands, spawn_paladin_oneshots, star_flash_texture,
+    unhold_body_particles, update_heal_cast_glows, update_paladin_oneshots,
+    update_repentance_swirls, BodyHeldParticle, STAR_ORBIT_RADII,
 };
 use arenasim::CharacterClass;
+use common::drawn_body::{
+    assert_held, cameras, drawn_centre, drawn_point, gait, unheld, COMBATANT_Y, PET_BODY_Y,
+    PET_SIM_Y,
+};
 
 const TICK: Duration = Duration::from_millis(16);
 const DT: f32 = 0.016;
@@ -57,6 +68,11 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
+        Self::at_frame(TICK)
+    }
+
+    /// The harness at `frame` a frame.
+    fn at_frame(frame: Duration) -> Self {
         let mut app = App::new();
         app.add_plugins((
             MinimalPlugins,
@@ -66,7 +82,7 @@ impl Harness {
         app.init_asset::<Mesh>();
         app.init_asset::<StandardMaterial>();
         app.init_asset::<Image>();
-        app.insert_resource(TimeUpdateStrategy::ManualDuration(TICK));
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(frame));
         app.insert_resource(AbilityDefinitions::default());
         app.insert_resource(CombatLog::default());
         app.insert_resource(ArenaDampening::default());
@@ -82,8 +98,10 @@ impl Harness {
                     update_auras,
                 )
                     .chain(),
-                // The visuals, as `states/mod.rs` orders them.
+                // The visuals, as `states/mod.rs` orders them, then the
+                // `BodyPlacement` pass (PostUpdate in the client).
                 (
+                    unhold_body_particles,
                     spawn_instant_cast_hands,
                     consume_cast_ending_signals,
                     spawn_paladin_oneshots,
@@ -93,12 +111,45 @@ impl Harness {
                     animate_client_particles,
                     billboard_hunter_shots,
                     cleanup_ice_blocks,
+                    place_paladin_oneshots,
+                    place_repentance_swirls,
+                    hold_body_particles,
                 )
                     .chain(),
             )
                 .chain(),
         );
         Harness { app }
+    }
+
+    /// The camera, as the hold reads it.
+    fn cam(&mut self) -> Option<Transform> {
+        let mut q = self
+            .app
+            .world_mut()
+            .query_filtered::<&Transform, With<Camera3d>>();
+        q.iter(self.app.world()).next().copied()
+    }
+
+    /// Where a swirl's rig, drawn held whole, truly is: the hold undone.
+    fn rig_truly(&mut self, g: &GlobalTransform) -> Vec3 {
+        match self.cam() {
+            Some(cam) => unheld(&cam, g.translation(), g.scale().x),
+            None => g.translation(),
+        }
+    }
+
+    /// A swirl piece's true world transform: its rig's hold undone (the rig
+    /// is never turned).
+    fn piece_truly(&mut self, piece: Entity) -> GlobalTransform {
+        let parent = self.app.world().get::<ChildOf>(piece).unwrap().parent();
+        let rig = *self.app.world().get::<GlobalTransform>(parent).unwrap();
+        let local = *self.app.world().get::<Transform>(piece).unwrap();
+        let origin = self.rig_truly(&rig);
+        GlobalTransform::from(Transform {
+            translation: origin + local.translation,
+            ..local
+        })
     }
 
     /// A unit as `spawn_combatant` builds it: capsule centre a yard above the
@@ -164,44 +215,54 @@ impl Harness {
         q.iter(self.app.world()).count()
     }
 
+    /// Every swirl: whose, and where its rig truly stands.
     fn swirls(&mut self) -> Vec<(Entity, Vec3)> {
         let mut q = self
             .app
             .world_mut()
             .query::<(&RepentanceSwirl, &GlobalTransform)>();
-        q.iter(self.app.world())
-            .map(|(s, g)| (s.owner, g.translation()))
+        let rows: Vec<(Entity, GlobalTransform)> = q
+            .iter(self.app.world())
+            .map(|(s, g)| (s.owner, *g))
+            .collect();
+        rows.into_iter()
+            .map(|(owner, g)| (owner, self.rig_truly(&g)))
             .collect()
     }
 
-    /// Every star: which it is, its world transform, its material.
+    /// Every star: which it is, its true world transform, its material.
     fn stars(&mut self) -> Vec<(RepentanceStar, GlobalTransform, StandardMaterial)> {
-        let mut q = self.app.world_mut().query::<(
-            &RepentanceStar,
-            &GlobalTransform,
-            &MeshMaterial3d<StandardMaterial>,
-        )>();
+        let mut q =
+            self.app
+                .world_mut()
+                .query::<(Entity, &RepentanceStar, &MeshMaterial3d<StandardMaterial>)>();
         let rows: Vec<_> = q
             .iter(self.app.world())
-            .map(|(s, g, m)| (*s, *g, m.0.clone()))
+            .map(|(e, s, m)| (e, *s, m.0.clone()))
             .collect();
-        let materials = self.app.world().resource::<Assets<StandardMaterial>>();
         rows.into_iter()
-            .map(|(s, g, m)| (s, g, materials.get(&m).unwrap().clone()))
+            .map(|(e, s, m)| {
+                let g = self.piece_truly(e);
+                let materials = self.app.world().resource::<Assets<StandardMaterial>>();
+                (s, g, materials.get(&m).unwrap().clone())
+            })
             .collect()
     }
 
     /// The swirl's living sparkles (owned particles; a spent one is shrunk to
     /// nothing until its swirl drops it), with their world transform.
     fn sparkles(&mut self) -> Vec<(GlobalTransform, Vec3, Handle<StandardMaterial>)> {
-        let mut q = self.app.world_mut().query::<(
-            &ClientParticle,
-            &GlobalTransform,
-            &MeshMaterial3d<StandardMaterial>,
-        )>();
-        q.iter(self.app.world())
-            .filter(|(p, _, _)| p.owned && p.age < p.life)
-            .map(|(p, g, m)| (*g, p.velocity, m.0.clone()))
+        let mut q =
+            self.app
+                .world_mut()
+                .query::<(Entity, &ClientParticle, &MeshMaterial3d<StandardMaterial>)>();
+        let rows: Vec<_> = q
+            .iter(self.app.world())
+            .filter(|(_, p, _)| p.owned && p.age < p.life)
+            .map(|(e, p, m)| (e, p.velocity, m.0.clone()))
+            .collect();
+        rows.into_iter()
+            .map(|(e, v, m)| (self.piece_truly(e), v, m))
             .collect()
     }
 
@@ -211,21 +272,16 @@ impl Harness {
         q.iter(self.app.world()).filter(|p| p.owned).count()
     }
 
-    /// The impact's particles: world-space ones, with where each will be at
-    /// the end of its life.
+    /// The impact's particles: world-space ones, with where each truly is
+    /// and where it will be at the end of its life.
     fn impact_particles(&mut self) -> Vec<(Vec3, Vec3)> {
         let mut q = self
             .app
             .world_mut()
-            .query::<(&ClientParticle, &Transform)>();
+            .query::<(&ClientParticle, &BodyHeldParticle)>();
         q.iter(self.app.world())
             .filter(|(p, _)| !p.owned)
-            .map(|(p, t)| {
-                (
-                    t.translation,
-                    t.translation + p.velocity * (p.life - p.age).max(0.0),
-                )
-            })
+            .map(|(p, held)| (held.at, held.at + p.velocity * (p.life - p.age).max(0.0)))
             .collect()
     }
 
@@ -409,47 +465,229 @@ fn the_landing_flashes_the_paladins_hands_and_bursts_gold_at_the_victims_chest()
     assert_eq!(h.swirls().len(), 1, "the swirl holds on");
 }
 
-/// At the match camera every impact particle stands in front of the
-/// victim's body for its whole life — beyond the farthest the capsule
-/// reaches toward the camera — while it still reads at the chest: within
-/// the bench's reach of the line from the camera through the chest.
+/// A frame length.
+fn ms(frame: Duration) -> f32 {
+    frame.as_secs_f32()
+}
+
+/// A Paladin and its victim — a Mage, or a Felhunter pet — whose drawn body
+/// is a `VisualBody` child at its rest pose: returns the Paladin, the victim,
+/// its body and its sim root's start.
+fn paladin_and_victim(h: &mut Harness, pet: bool) -> (Entity, Entity, Entity, Vec3) {
+    let paladin = h.unit(1, CharacterClass::Paladin, Vec3::new(-4.0, 1.0, 0.0));
+    let (start, rest) = if pet {
+        (Vec3::new(4.0, PET_SIM_Y, 1.0), PET_BODY_Y)
+    } else {
+        (Vec3::new(4.0, COMBATANT_Y, 1.0), 0.0)
+    };
+    let world = h.app.world_mut();
+    let victim = world
+        .spawn((
+            Combatant::new(2, 0, CharacterClass::Warlock),
+            Transform::from_translation(start),
+        ))
+        .id();
+    if pet {
+        world.entity_mut(victim).insert(Pet {
+            owner: paladin,
+            pet_type: PetType::Felhunter,
+        });
+    }
+    let body = world
+        .spawn((
+            VisualBody { rest_y: rest },
+            Transform::from_xyz(0.0, rest, 0.0),
+        ))
+        .id();
+    world.entity_mut(victim).add_child(body);
+    (paladin, victim, body, start)
+}
+
+/// Moves the victim's sim root to `root` and its drawn body `offset` off its
+/// rest pose, as the sim and the gaits (or a Cyclone's lift) do.
+fn pose_victim(h: &mut Harness, victim: Entity, body: Entity, root: Vec3, offset: f32, pet: bool) {
+    let rest = if pet { PET_BODY_Y } else { 0.0 };
+    let world = h.app.world_mut();
+    world.get_mut::<Transform>(victim).unwrap().translation = root;
+    world.get_mut::<Transform>(body).unwrap().translation.y = rest + offset;
+}
+
+/// Every impact particle, swirl star and sparkle: its entity, kind and
+/// world transform.
+fn drawn_pieces(h: &mut Harness) -> Vec<(Entity, &'static str, GlobalTransform)> {
+    let world = h.app.world_mut();
+    let mut out: Vec<(Entity, &'static str, GlobalTransform)> = Vec::new();
+    let mut q = world.query::<(Entity, &ClientParticle, &GlobalTransform)>();
+    for (e, p, g) in q.iter(world) {
+        if p.age < p.life {
+            out.push((e, if p.owned { "sparkle" } else { "impact" }, *g));
+        }
+    }
+    let mut q = world.query::<(Entity, &RepentanceStar, &GlobalTransform)>();
+    for (e, _, g) in q.iter(world) {
+        out.push((e, "star", *g));
+    }
+    out
+}
+
+/// Repentance on a victim that runs at real-play speed, bobs on its gait
+/// and is lifted 1.5 yd as a Cyclone lifts one, a combatant and a pet, at 8,
+/// 16 and 33 ms frames: every frame the swirl stands at the DRAWN head, and
+/// every impact particle is born at the drawn body as it stands that frame —
+/// against a twin whose body never leaves its rest pose, each particle is
+/// that frame's offset higher, and stays so as it flies (world-space after
+/// birth). Repentance lands at 0.3 s, so the impact's emission spans the
+/// lift.
 #[test]
-fn the_impact_stands_in_front_of_the_body_at_the_match_camera() {
-    let zoom = CameraController::default().zoom_distance;
-    let mut checked = 0;
-    for step in 0..4 {
-        let yaw = step as f32 * FRAC_PI_2 + 0.3;
-        let mut h = Harness::new();
-        let (paladin, mage, at) = paladin_and_mage(&mut h);
-        let cam = match_camera(at, zoom, yaw);
-        h.camera(cam);
-        h.repent(paladin, mage);
-        h.tick_secs(0.3);
-        let chest = at + Vec3::Y * CHEST_ABOVE_CENTRE;
-        let toward = (cam.translation - chest).normalize();
-        // How far the capsule reaches from the chest toward this camera:
-        // its top hemisphere, centred 0.3 above the chest, radius 0.5.
-        let reach = 0.3 * toward.y + 0.5;
-        assert!(reach <= REPENTANCE_IMPACT_BODY_REACH + 1e-6);
-        let particles = h.impact_particles();
-        assert!(particles.len() > 15, "{} particles", particles.len());
-        for (now, end) in particles {
-            for p in [now, end] {
-                let along = (p - chest).dot(toward);
-                assert!(
-                    along > reach,
-                    "yaw {yaw}: {p} is {along} toward, behind {reach}"
+fn the_impact_and_the_swirl_ride_the_drawn_body() {
+    for frame in [8u64, 16, 33].map(Duration::from_millis) {
+        let dt = ms(frame);
+        for pet in [false, true] {
+            let mut lifted = Harness::at_frame(frame);
+            let mut flat = Harness::at_frame(frame);
+            let (pa, va, ba, start) = paladin_and_victim(&mut lifted, pet);
+            let (pb, vb, bb, _) = paladin_and_victim(&mut flat, pet);
+            let land = (0.3 / dt).ceil() as u32;
+            let mut born: std::collections::HashMap<Entity, f32> = Default::default();
+            for f in 0..((1.0 / dt) as u32) {
+                if f == land {
+                    lifted.repent(pa, va);
+                    flat.repent(pb, vb);
+                }
+                let (root, offset) = gait(start, f, dt);
+                pose_victim(&mut lifted, va, ba, root, offset, pet);
+                pose_victim(&mut flat, vb, bb, root, 0.0, pet);
+                lifted.tick(1);
+                flat.tick(1);
+                let label = format!("{} ms pet {pet} frame {f}", frame.as_millis());
+                if f > land {
+                    let swirls = lifted.swirls();
+                    assert_eq!(swirls.len(), 1, "{label}");
+                    let head = drawn_point(root, offset, 2.25, pet);
+                    assert!(
+                        swirls[0].1.distance(head) < 1e-4,
+                        "{label}: the swirl at {}, the drawn head {head}",
+                        swirls[0].1
+                    );
+                }
+                let truly = |h: &mut Harness| -> Vec<(Entity, Vec3)> {
+                    let world = h.app.world_mut();
+                    let mut q = world.query::<(Entity, &ClientParticle, &BodyHeldParticle)>();
+                    let mut v: Vec<(Entity, Vec3)> = q
+                        .iter(world)
+                        .filter(|(_, p, _)| p.age < p.life)
+                        .map(|(e, _, b)| (e, b.at))
+                        .collect();
+                    v.sort_by_key(|(e, _)| *e);
+                    v
+                };
+                let (a, b) = (truly(&mut lifted), truly(&mut flat));
+                assert_eq!(
+                    a.iter().map(|(e, _)| *e).collect::<Vec<_>>(),
+                    b.iter().map(|(e, _)| *e).collect::<Vec<_>>(),
+                    "{label}: the twins emit alike"
                 );
-                let off_line = (p - chest - toward * along).length();
-                assert!(
-                    off_line < 0.55,
-                    "yaw {yaw}: {p} is {off_line} off the chest"
-                );
-                checked += 1;
+                for ((e, at), (_, twin)) in a.iter().zip(&b) {
+                    let birth = *born.entry(*e).or_insert(offset);
+                    assert!(
+                        (*at - *twin - Vec3::Y * birth).length() < 1e-4,
+                        "{label}: a particle {} above its twin, born {birth} off rest",
+                        (*at - *twin).y
+                    );
+                }
+            }
+            // The impact was emitted across the lift.
+            let lifted_births = born.values().filter(|o| **o > 1.0).count();
+            assert!(
+                lifted_births > 0 && lifted_births < born.len(),
+                "{} ms pet {pet}: {lifted_births} of {} born lifted",
+                frame.as_millis(),
+                born.len()
+            );
+        }
+    }
+}
+
+/// From the match camera and the near low one, on a victim that runs, bobs
+/// and is lifted, a combatant and a pet, at 8, 16 and 33 ms frames: every
+/// impact particle, swirl star and sparkle is drawn in front of the victim's
+/// RENDERED body as it stands this frame — on its own view ray from where it
+/// truly is (read off a twin with no camera, which holds nothing), at least
+/// the clearance in front of the body's nearest point, and scaled by its
+/// depth ratio.
+#[test]
+fn every_piece_is_drawn_in_front_of_the_rendered_body() {
+    let (mut checked, mut moved) = (
+        std::collections::BTreeMap::<&str, usize>::new(),
+        std::collections::BTreeMap::<&str, usize>::new(),
+    );
+    for frame in [8u64, 16, 33].map(Duration::from_millis) {
+        let dt = ms(frame);
+        for pet in [false, true] {
+            let start_root = if pet {
+                Vec3::new(4.0, PET_SIM_Y, 1.0)
+            } else {
+                Vec3::new(4.0, COMBATANT_Y, 1.0)
+            };
+            for cam in cameras(start_root) {
+                let mut held = Harness::at_frame(frame);
+                let mut twin = Harness::at_frame(frame);
+                let (pa, va, ba, start) = paladin_and_victim(&mut held, pet);
+                let (pb, vb, bb, _) = paladin_and_victim(&mut twin, pet);
+                held.camera(cam);
+                // The twin allocates the same entities, and holds nothing.
+                twin.app.world_mut().spawn_empty();
+                let land = (0.3 / dt).ceil() as u32;
+                for f in 0..((0.9 / dt) as u32) {
+                    if f == land {
+                        held.repent(pa, va);
+                        twin.repent(pb, vb);
+                    }
+                    let (root, offset) = gait(start, f, dt);
+                    pose_victim(&mut held, va, ba, root, offset, pet);
+                    pose_victim(&mut twin, vb, bb, root, offset, pet);
+                    held.tick(1);
+                    twin.tick(1);
+                    let centre = drawn_centre(root, offset, pet);
+                    let truly: std::collections::HashMap<Entity, GlobalTransform> =
+                        drawn_pieces(&mut twin)
+                            .into_iter()
+                            .map(|(e, _, g)| (e, g))
+                            .collect();
+                    for (e, kind, g) in drawn_pieces(&mut held) {
+                        let t = truly[&e];
+                        let label = format!(
+                            "{} ms pet {pet} cam {} frame {f}: {kind}",
+                            frame.as_millis(),
+                            cam.translation
+                        );
+                        let k = g.scale().x / t.scale().x;
+                        if assert_held(
+                            &label,
+                            &cam,
+                            t.translation(),
+                            g.translation(),
+                            k,
+                            centre,
+                            pet,
+                        ) {
+                            *moved.entry(kind).or_default() += 1;
+                        }
+                        *checked.entry(kind).or_default() += 1;
+                    }
+                }
             }
         }
     }
-    assert!(checked > 100, "{checked}");
+    // Every kind of piece was drawn, and every kind was held.
+    let kinds = |m: &std::collections::BTreeMap<&str, usize>| -> Vec<String> {
+        m.iter()
+            .filter(|(_, n)| **n > 0)
+            .map(|(k, _)| k.to_string())
+            .collect()
+    };
+    assert_eq!(kinds(&checked), ["impact", "sparkle", "star"]);
+    assert_eq!(kinds(&moved), ["impact", "sparkle", "star"]);
 }
 
 // ── the swirl ───────────────────────────────────────────────────────────────

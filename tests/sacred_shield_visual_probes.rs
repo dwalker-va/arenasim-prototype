@@ -11,6 +11,14 @@
 //! tests; here the production systems run in the order `states/mod.rs`
 //! registers them, on `MinimalPlugins` + `AssetPlugin` + `TransformPlugin`
 //! (no window, no GPU). The last test plays a real match.
+//!
+//! With a camera every one-shot rig, flare and spark is drawn held in front
+//! of its unit's rendered body (`body_hold.rs`): a one-shot piece is read
+//! where it truly is by undoing its rig's hold, and a flare or spark is held
+//! to the bench by where it is DRAWN — on the view ray of the bench's point,
+//! scaled by that point's depth ratio, so the same pixels the bench draws.
+
+mod common;
 
 use std::f32::consts::{FRAC_PI_2, TAU};
 use std::time::Duration;
@@ -30,17 +38,22 @@ use arenasim::states::play_match::components::{
     ParticleFacing, ShieldCard, ShieldKind, ShieldLayer, ShieldPhase, ShieldVisual, VisualBody,
     SACRED_SHIELD_AURA,
 };
+use arenasim::states::play_match::components::{Pet, PetType};
 use arenasim::states::play_match::triggered_absorbs::{
     fire_triggered_absorbs, AbsorbSource, ShieldFrom, TriggeredAbsorbSlot,
 };
 use arenasim::states::play_match::{
-    animate_client_particles, billboard_hunter_shots, consume_cast_ending_signals, is_live_shield,
-    oneshot_glyph_texture, piece_pose, place_shield_cards, shield_tuning, spawn_instant_cast_hands,
-    spawn_paladin_oneshots, star_flash_texture, update_auras, update_heal_cast_glows,
+    animate_client_particles, billboard_hunter_shots, consume_cast_ending_signals,
+    hold_body_particles, is_live_shield, oneshot_glyph_texture, piece_pose, place_paladin_oneshots,
+    place_shield_cards, shield_tuning, spawn_instant_cast_hands, spawn_paladin_oneshots,
+    star_flash_texture, unhold_body_particles, update_auras, update_heal_cast_glows,
     update_paladin_oneshots, update_shield_visuals, GameRng, PWS_CLIENT_TO_RIG,
     PW_SHIELD_AURA_NAME, SACRED_SHIELD_AURA_NAME, SS_CARD_QUAD, SS_RIM_RGB, SS_STREAK_RGB,
 };
 use arenasim::CharacterClass;
+use common::drawn_body::{
+    assert_held, cameras, depth, drawn_centre, gait, COMBATANT_Y, PET_BODY_Y, PET_SIM_Y,
+};
 
 const TICK: Duration = Duration::from_millis(16);
 const DT: f32 = 0.016;
@@ -60,6 +73,11 @@ struct Drawn {
 
 impl Harness {
     fn new() -> Self {
+        Self::at_frame(TICK)
+    }
+
+    /// The harness at `frame` a frame.
+    fn at_frame(frame: Duration) -> Self {
         let mut app = App::new();
         app.add_plugins((
             MinimalPlugins,
@@ -69,7 +87,7 @@ impl Harness {
         app.init_asset::<Mesh>();
         app.init_asset::<StandardMaterial>();
         app.init_asset::<Image>();
-        app.insert_resource(TimeUpdateStrategy::ManualDuration(TICK));
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(frame));
         app.insert_resource(AbilityDefinitions::default());
         app.insert_resource(ArenaDampening::default());
         app.insert_resource(CombatLog::default());
@@ -80,6 +98,7 @@ impl Harness {
         app.add_systems(
             Update,
             (
+                unhold_body_particles,
                 spawn_instant_cast_hands,
                 consume_cast_ending_signals,
                 spawn_paladin_oneshots,
@@ -94,7 +113,12 @@ impl Harness {
         );
         app.add_systems(
             PostUpdate,
-            place_shield_cards.before(TransformSystem::TransformPropagate),
+            (
+                place_shield_cards,
+                place_paladin_oneshots,
+                hold_body_particles,
+            )
+                .before(TransformSystem::TransformPropagate),
         );
         Harness { app }
     }
@@ -271,21 +295,46 @@ impl Harness {
             .count_vertices()
     }
 
-    /// The one-shot pieces playing, as (role, entity, world pose, material).
+    /// The camera, as the hold reads it.
+    fn cam(&mut self) -> Option<Transform> {
+        let mut q = self
+            .app
+            .world_mut()
+            .query_filtered::<&Transform, With<Camera3d>>();
+        q.iter(self.app.world()).next().copied()
+    }
+
+    /// The one-shot pieces playing, as (role, entity, true world pose,
+    /// material): each rig is drawn held whole in front of its unit's body
+    /// (a homothety about the eye), here undone; the rig is never turned.
     fn pieces(&mut self) -> Vec<(OneShotPieceRole, Entity, Transform, StandardMaterial)> {
+        let cam = self.cam();
         let mut q = self.app.world_mut().query::<(
             Entity,
             &PaladinOneShotPiece,
-            &GlobalTransform,
+            &Transform,
+            &ChildOf,
             &MeshMaterial3d<StandardMaterial>,
         )>();
         let rows: Vec<_> = q
             .iter(self.app.world())
-            .map(|(e, p, g, m)| (p.role, e, g.compute_transform(), m.0.clone()))
+            .map(|(e, p, t, parent, m)| (p.role, e, *t, parent.parent(), m.0.clone()))
             .collect();
-        let materials = self.app.world().resource::<Assets<StandardMaterial>>();
+        let world = self.app.world();
+        let materials = world.resource::<Assets<StandardMaterial>>();
         rows.into_iter()
-            .map(|(r, e, g, m)| (r, e, g, materials.get(&m).unwrap().clone()))
+            .map(|(r, e, local, rig, m)| {
+                let g = world.get::<GlobalTransform>(rig).unwrap();
+                let origin = match cam {
+                    Some(c) => c.translation + (g.translation() - c.translation) / g.scale().x,
+                    None => g.translation(),
+                };
+                let truly = Transform {
+                    translation: origin + local.translation,
+                    ..local
+                };
+                (r, e, truly, materials.get(&m).unwrap().clone())
+            })
             .collect()
     }
 
@@ -441,6 +490,27 @@ fn match_camera(target: Vec3, yaw: f32) -> Transform {
             c.zoom_distance * c.pitch.sin() * yaw.cos(),
         );
     Transform::from_translation(at).looking_at(target, Vec3::Y)
+}
+
+/// Whether a sprite drawn as `g` is the one the bench puts at `place`,
+/// `width` across: on `place`'s view ray, at `width` times the ratio of its
+/// depth to `place`'s — the same pixels — or at `place` at `width` when it
+/// is not held.
+fn drawn_as(cam: &Transform, g: &Transform, place: Vec3, width: f32) -> bool {
+    let eye = cam.translation;
+    let on_ray = (g.translation - eye)
+        .normalize()
+        .dot((place - eye).normalize())
+        > 1.0 - 1e-6;
+    let k = depth(cam, g.translation) / depth(cam, place);
+    on_ray && (g.scale.x * 2.0 - width * k).abs() < 1e-4 && k <= 1.0 + 1e-4
+}
+
+/// Where a sprite drawn as `g`, truly `width` across, truly is: its hold
+/// (the homothety about the eye that scaled it) undone.
+fn sprite_truly(cam: &Transform, g: &Transform, width: f32) -> Vec3 {
+    let k = g.scale.x * 2.0 / width;
+    cam.translation + (g.translation - cam.translation) / k
 }
 
 // ── routing ─────────────────────────────────────────────────────────────────
@@ -1005,13 +1075,11 @@ fn every_flare_and_spark_is_the_benchs_frame_by_frame() {
             }
             let place = centre + want.offset * r;
             assert!(
-                (drawn.g.translation - place).length() < 1e-3,
-                "{what}: at {} vs {place}",
-                drawn.g.translation
-            );
-            assert!(
-                (drawn.g.scale.x * 2.0 - want.width * r).abs() < 1e-4,
-                "{what}: width"
+                drawn_as(&cam, &drawn.g, place, want.width * r),
+                "{what}: drawn at {} {} across, not as {place} {} across",
+                drawn.g.translation,
+                drawn.g.scale.x * 2.0,
+                want.width * r
             );
             // The roll: its up axis turned `roll` in the view plane.
             let up = drawn.g.rotation * Vec3::Y;
@@ -1052,7 +1120,7 @@ fn eight_flares_rise_over_the_card_while_it_holds() {
     let mut h = Harness::new();
     let at = Vec3::new(1.0, 1.0, 1.0);
     let rogue = h.unit(CharacterClass::Rogue, at);
-    h.camera(Vec3::new(0.0, 30.0, 25.0), Vec3::ZERO);
+    let cam = h.camera(Vec3::new(0.0, 30.0, 25.0), Vec3::ZERO);
     h.give_absorb(rogue, 40.0);
     h.run_to(rogue, ShieldPhase::Birth, 0.2);
     let lit = |h: &mut Harness| -> Vec<Drawn> {
@@ -1074,14 +1142,15 @@ fn eight_flares_rise_over_the_card_while_it_holds() {
         let flares = lit(&mut h);
         assert!(flares.len() >= 7, "{} of 8 flares lit", flares.len());
         for d in &flares {
-            let off = d.g.translation - centre;
+            let truly = sprite_truly(&cam, &d.g, 0.3 * r);
+            let off = truly - centre;
             assert!(off.x.abs() <= 0.7 * r + 1e-3, "{:?} x {off}", d.layer);
             assert!(off.z.abs() <= 0.2 * r + 1e-3, "{:?} z {off}", d.layer);
             assert!(
                 off.y >= -0.8 * r - 1e-3 && off.y <= (0.8 + 0.3) * r + 1e-3,
                 "{off}"
             );
-            assert!((d.g.scale.x * 2.0 - 0.3 * r).abs() < 1e-4, "0.3 across");
+            assert!(drawn_as(&cam, &d.g, truly, 0.3 * r), "0.3 across");
             assert!(d.material.base_color.alpha() <= 0.61 + 1e-4);
             let c = srgb_u8(d.material.base_color);
             // White fading toward (241, 234, 44) and back: red and green stay
@@ -1091,7 +1160,7 @@ fn eight_flares_rise_over_the_card_while_it_holds() {
         }
         let now: Vec<(ShieldLayer, f32)> = flares
             .iter()
-            .map(|d| (d.layer, d.g.translation.y))
+            .map(|d| (d.layer, sprite_truly(&cam, &d.g, 0.3 * r).y))
             .collect();
         if let Some(prev) = &before {
             rises += now
@@ -1164,7 +1233,7 @@ fn the_death_swells_the_card_and_throws_six_gold_sparks() {
     let t = h.rig(rogue).unwrap().t;
     let mut angles: Vec<f32> = Vec::new();
     for d in &ring {
-        let off = d.g.translation - centre;
+        let off = sprite_truly(&cam, &d.g, 0.25 * r) - centre;
         assert!(
             off.y.abs() < 1e-3,
             "{:?} off the ring's plane: {off}",
@@ -1178,7 +1247,7 @@ fn the_death_swells_the_card_and_throws_six_gold_sparks() {
         );
         assert_eq!(srgb_u8(d.material.base_color), [240, 191, 59], "gold");
         assert!(faces_camera(&d.g, &cam));
-        assert!((d.g.scale.x * 2.0 - 0.25 * r).abs() < 1e-4);
+        assert!(drawn_as(&cam, &d.g, centre + off, 0.25 * r), "0.25 across");
         angles.push(off.z.atan2(off.x).rem_euclid(TAU));
     }
     angles.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -1483,7 +1552,7 @@ fn the_card_flares_and_sparks_ride_the_drawn_body() {
     let start = Vec3::new(1.0, 1.0, 1.0);
     let rogue = h.unit(CharacterClass::Rogue, start);
     let body = h.app.world().get::<Children>(rogue).unwrap()[0];
-    h.camera(Vec3::new(0.0, 30.0, 25.0), Vec3::ZERO);
+    let cam = h.camera(Vec3::new(0.0, 30.0, 25.0), Vec3::ZERO);
     h.give_absorb(rogue, 40.0);
     h.run_to(rogue, ShieldPhase::Loop, 0.5);
     let (mut cards, mut flares, mut sparks) = (0, 0, 0);
@@ -1530,7 +1599,7 @@ fn the_card_flares_and_sparks_ride_the_drawn_body() {
                     cards += 1;
                 }
                 ShieldLayer::Flare(_) if d.material.base_color.alpha() > 0.0 => {
-                    let off = d.g.translation - centre;
+                    let off = sprite_truly(&cam, &d.g, 0.3 * r) - centre;
                     assert!(
                         off.x.abs() <= 0.7 * r + 1e-3
                             && off.z.abs() <= 0.2 * r + 1e-3
@@ -1552,7 +1621,7 @@ fn the_card_flares_and_sparks_ride_the_drawn_body() {
         let ring = feet + Vec3::Y * ((SS_CARD_QUAD[2] + SS_CARD_QUAD[3]) / 2.0 + 0.15) * r;
         for d in h.drawn(rogue, ShieldKind::SacredShield) {
             if matches!(d.layer, ShieldLayer::Spark(_)) && d.material.base_color.alpha() > 0.0 {
-                let off = d.g.translation - ring;
+                let off = sprite_truly(&cam, &d.g, 0.25 * r) - ring;
                 assert!(
                     off.y.abs() < 1e-3,
                     "frame {frame}: {:?} off the drawn ring's plane: {off}",
@@ -1565,4 +1634,123 @@ fn the_card_flares_and_sparks_ride_the_drawn_body() {
     assert_eq!(cards, 3 * 60, "every card layer, every frame");
     assert!(flares > 300, "only {flares} lit flares checked");
     assert!(sparks >= 30, "only {sparks} lit sparks checked");
+}
+
+/// A Rogue — or a pet — with its drawn body a `VisualBody` child at its rest
+/// pose: the unit, its body and its start.
+fn bearer(h: &mut Harness, pet: bool) -> (Entity, Entity, Vec3) {
+    let (start, rest) = if pet {
+        (Vec3::new(1.0, PET_SIM_Y, 1.0), PET_BODY_Y)
+    } else {
+        (Vec3::new(1.0, COMBATANT_Y, 1.0), 0.0)
+    };
+    let world = h.app.world_mut();
+    let unit = world
+        .spawn((
+            Combatant::new(1, 0, CharacterClass::Rogue),
+            Transform::from_translation(start),
+            ActiveAuras::default(),
+        ))
+        .id();
+    if pet {
+        world.entity_mut(unit).insert(Pet {
+            owner: Entity::PLACEHOLDER,
+            pet_type: PetType::Spider,
+        });
+    }
+    let body = world
+        .spawn((
+            VisualBody { rest_y: rest },
+            Transform::from_xyz(0.0, rest, 0.0),
+        ))
+        .id();
+    world.entity_mut(unit).add_child(body);
+    (unit, body, start)
+}
+
+/// From the match camera and the near low one, on a bearer that runs at
+/// real-play speed, bobs on its gait and is lifted 1.5 yd as a Cyclone lifts
+/// one, a combatant and a pet, at 8, 16 and 33 ms frames, through the
+/// card's birth, its loop and its death: every lit flare and spark is drawn
+/// where the bench puts it on the DRAWN body this frame — on its view ray,
+/// scaled by its depth ratio — and at least the clearance in front of that
+/// body's nearest point.
+#[test]
+fn every_flare_and_spark_is_drawn_in_front_of_the_rendered_body() {
+    let r = PWS_CLIENT_TO_RIG;
+    let mut checked: std::collections::BTreeSet<String> = Default::default();
+    let mut held: std::collections::BTreeSet<String> = Default::default();
+    for frame in [8u64, 16, 33].map(Duration::from_millis) {
+        let dt = frame.as_secs_f32();
+        for pet in [false, true] {
+            let start = bearer(&mut Harness::new(), pet).2;
+            for cam in cameras(start) {
+                let mut h = Harness::at_frame(frame);
+                let (unit, body, _) = bearer(&mut h, pet);
+                h.app.world_mut().spawn((Camera3d::default(), cam));
+                h.give_absorb(unit, 40.0);
+                let rest = if pet { PET_BODY_Y } else { 0.0 };
+                let mut ended = false;
+                for f in 0..((1.6 / dt) as u32) {
+                    if !ended && f as f32 * dt >= 1.1 {
+                        h.auras(unit).auras.clear();
+                        ended = true;
+                    }
+                    let (root, offset) = gait(start, f, dt);
+                    {
+                        let world = h.app.world_mut();
+                        world.get_mut::<Transform>(unit).unwrap().translation = root;
+                        world.get_mut::<Transform>(body).unwrap().translation.y = rest + offset;
+                    }
+                    h.tick(1);
+                    let Some(rig) = h.rig(unit) else {
+                        break;
+                    };
+                    let ms = rig.t * 1000.0;
+                    let dying = rig.phase == ShieldPhase::Death;
+                    let d = match rig.phase {
+                        ShieldPhase::Birth => ms,
+                        _ => 700.0 + ms,
+                    };
+                    let centre = drawn_centre(root, offset, pet);
+                    let card = centre - Vec3::Y * HALF_HEIGHT
+                        + Vec3::Y * (SS_CARD_QUAD[2] + SS_CARD_QUAD[3]) / 2.0 * r;
+                    for drawn in h.drawn(unit, ShieldKind::SacredShield) {
+                        let want = match drawn.layer {
+                            ShieldLayer::Flare(k) => bench_flare(k as u32, d, dying),
+                            ShieldLayer::Spark(k) => {
+                                dying.then(|| bench_spark(k as u32, ms)).flatten()
+                            }
+                            _ => continue,
+                        };
+                        let Some(want) = want else {
+                            continue;
+                        };
+                        let label = format!(
+                            "{} ms pet {pet} cam {} frame {f}: {:?}",
+                            frame.as_millis(),
+                            cam.translation,
+                            drawn.layer
+                        );
+                        let place = card + want.offset * r;
+                        let k = drawn.g.scale.x * 2.0 / (want.width * r);
+                        let layer = format!("{:?}", drawn.layer);
+                        if assert_held(&label, &cam, place, drawn.g.translation, k, centre, pet) {
+                            held.insert(layer.clone());
+                        }
+                        checked.insert(layer);
+                    }
+                }
+                assert!(ended, "the absorb never ended");
+            }
+        }
+    }
+    // Every flare and every spark was drawn, and each was held in front of
+    // the body on some frame.
+    let every: std::collections::BTreeSet<String> = (0..8u8)
+        .map(|k| format!("{:?}", ShieldLayer::Flare(k)))
+        .chain((0..6u8).map(|k| format!("{:?}", ShieldLayer::Spark(k))))
+        .collect();
+    assert_eq!(checked, every);
+    assert_eq!(held, every);
 }

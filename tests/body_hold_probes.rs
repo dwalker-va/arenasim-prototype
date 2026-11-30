@@ -8,7 +8,9 @@
 //! and scales it by the same ratio. These probes hold it to that, from every
 //! camera the client allows, for a combatant and a pet, against the RENDERED
 //! body (`VisualBody`) rather than the sim root, on a body that runs, bobs and
-//! is lifted, at 8, 16 and 33 ms frames.
+//! is lifted, at 8, 16 and 33 ms frames, under a camera that holds still and
+//! one that moves every frame; and so do the whole-rig hold (`held_whole`)
+//! and the world-space particle hold (`hold_body_particles`).
 //!
 //! Every expected value is derived here from the body's shape — a combatant
 //! is `Capsule3d::new(0.5, 1.5)` centred on its body; a pet is
@@ -22,7 +24,10 @@ use bevy::prelude::*;
 use bevy::time::TimeUpdateStrategy;
 
 use arenasim::states::play_match::components::{Combatant, Pet, PetType, VisualBody};
-use arenasim::states::play_match::{body_capsule, body_held_point, BodyHold, HoldDisjoint};
+use arenasim::states::play_match::{
+    body_capsule, body_held_point, held_whole, hold_body_particles, BodyHeldParticle, BodyHold,
+    HoldDisjoint,
+};
 use arenasim::CharacterClass;
 
 /// The clearance in front of the body's nearest point.
@@ -398,4 +403,247 @@ fn no_camera_and_no_body_in_front_hold_nothing() {
     let behind = body_capsule(Vec3::new(0.0, 1.0, -1.0), false);
     let at = Vec3::new(0.0, 1.0, 5.0);
     assert_eq!(body_held_point(at, behind, eye, forward), (at, 1.0));
+}
+
+// ── A camera that moves ─────────────────────────────────────────────────────
+
+/// A rig drawn held whole in front of `owner`'s rendered body ([`held_whole`]):
+/// `at` is where it truly is; its children are posed in its frame as they
+/// truly are.
+#[derive(Component)]
+struct Rig {
+    owner: Entity,
+    at: Vec3,
+}
+
+/// The probe's whole-rig placement, the shape of every whole-rig hold in the
+/// client.
+fn hold_rigs(
+    hold: BodyHold,
+    mut rigs: Query<(&Rig, &mut Transform, &Children), HoldDisjoint>,
+    kids: Query<&Transform, (Without<Rig>, HoldDisjoint)>,
+) {
+    let view = hold.view();
+    for (rig, mut transform, children) in rigs.iter_mut() {
+        let Some(body) = hold.body(rig.owner) else {
+            continue;
+        };
+        let pieces: Vec<Vec3> = children
+            .iter()
+            .filter_map(|c| kids.get(c).ok())
+            .map(|t| rig.at + t.translation)
+            .collect();
+        let (drawn, k) = held_whole(view, rig.at, pieces, body.capsule());
+        transform.translation = drawn;
+        transform.scale = Vec3::splat(k);
+    }
+}
+
+/// The client camera's orbit at frame `t` seconds: turning about the body at
+/// up to 2.4 rad/s, pitching through the whole range the client allows and
+/// zooming from 20 to 80 yd — every frame a different camera, as a player
+/// orbiting with the mouse makes it.
+fn moving_camera(target: Vec3, t: f32) -> Transform {
+    let polar = 0.8 + 0.7 * (t * 1.7).sin();
+    let zoom = 50.0 + 30.0 * (t * 1.3).sin();
+    let yaw = 2.4 * t;
+    orbit(target, polar.clamp(0.1, 1.5), zoom, yaw)
+}
+
+/// Every hold reads THIS frame's camera. The camera moves every frame — it
+/// turns, pitches and zooms, written before the hold as
+/// `update_camera_position` writes it in `Update` — while the body runs,
+/// bobs and is lifted, at 8, 16 and 33 ms frames: every piece held one by
+/// one, every world-space particle held by `hold_body_particles`, and every
+/// piece of a rig held whole, is drawn on its own view ray from this frame's
+/// eye, in front of the drawn body's nearest point as this frame's camera
+/// sees it, at the ratio of its depths. A hold that read the camera a frame
+/// late (its last propagated pose) would put every piece on last frame's
+/// rays.
+#[test]
+fn every_hold_follows_a_moving_camera() {
+    let mut checked = [0usize; 3];
+    let mut held = [0usize; 3];
+    for frame_ms in [8u64, 16, 33] {
+        let frame = Duration::from_millis(frame_ms);
+        for pet in [false, true] {
+            let start = Vec3::new(2.0, 1.0, -3.0);
+            let mut p = Probe::new(frame, pet, start);
+            p.app.add_systems(
+                PostUpdate,
+                (hold_body_particles, hold_rigs)
+                    .before(bevy::transform::TransformSystem::TransformPropagate),
+            );
+            let camera = p
+                .app
+                .world_mut()
+                .spawn((Camera3d::default(), moving_camera(start, 0.0)))
+                .id();
+            let seeds = 0..16u32;
+            let pieces: Vec<Entity> = seeds
+                .clone()
+                .map(|seed| {
+                    let at = scatter(start, seed);
+                    p.app
+                        .world_mut()
+                        .spawn((Piece { owner: p.unit, at }, Transform::from_translation(at)))
+                        .id()
+                })
+                .collect();
+            let particles: Vec<Entity> = seeds
+                .clone()
+                .map(|seed| {
+                    let at = scatter(start, seed + 100);
+                    p.app
+                        .world_mut()
+                        .spawn((
+                            BodyHeldParticle {
+                                body: p.unit,
+                                at,
+                                born_on: None,
+                            },
+                            Transform::from_translation(at),
+                        ))
+                        .id()
+                })
+                .collect();
+            let rig = p
+                .app
+                .world_mut()
+                .spawn((
+                    Rig {
+                        owner: p.unit,
+                        at: start,
+                    },
+                    Transform::from_translation(start),
+                ))
+                .id();
+            let kids: Vec<Entity> = seeds
+                .map(|seed| {
+                    let local = scatter(Vec3::ZERO, seed + 200);
+                    let kid = p
+                        .app
+                        .world_mut()
+                        .spawn(Transform::from_translation(local))
+                        .id();
+                    p.app.world_mut().entity_mut(rig).add_child(kid);
+                    kid
+                })
+                .collect();
+            let rest = if pet { -PET_DROP } else { 0.0 };
+            let mut t = 0.0f32;
+            for _ in 0..(600 / frame_ms) {
+                t += frame_ms as f32 / 1000.0;
+                let root = start + Vec3::new(3.0 * (t * 2.5).sin(), 0.0, 2.0 * (t * 2.3).sin());
+                let bob = 0.1 * (t * 9.0).sin() + if t > 0.3 { 1.5 } else { 0.0 };
+                let cam = moving_camera(start, t);
+                {
+                    let world = p.app.world_mut();
+                    world.get_mut::<Transform>(p.unit).unwrap().translation = root;
+                    world.get_mut::<Transform>(p.body).unwrap().translation.y = rest + bob;
+                    *world.get_mut::<Transform>(camera).unwrap() = cam;
+                }
+                // Everything rides the body, as every effect's pieces do; a
+                // particle is put back where it truly is, as
+                // `unhold_body_particles` and the ager leave it.
+                for (seed, piece) in pieces.iter().enumerate() {
+                    let at = scatter(root + Vec3::Y * bob, seed as u32);
+                    p.app.world_mut().get_mut::<Piece>(*piece).unwrap().at = at;
+                }
+                for (seed, particle) in particles.iter().enumerate() {
+                    let at = scatter(root + Vec3::Y * bob, seed as u32 + 100);
+                    let world = p.app.world_mut();
+                    *world.get_mut::<Transform>(*particle).unwrap() =
+                        Transform::from_translation(at);
+                }
+                let rig_at = root + Vec3::Y * bob;
+                p.app.world_mut().get_mut::<Rig>(rig).unwrap().at = rig_at;
+                p.app.update();
+
+                let centre = p.drawn_centre();
+                let nearest = body_nearest(&cam, centre, p.pet);
+                let (eye, forward) = (cam.translation, cam.forward().as_vec3());
+                let depth = |q: Vec3| (q - eye).dot(forward);
+                let world = p.app.world();
+                let truly_kid =
+                    |kid: Entity| rig_at + world.get::<Transform>(kid).unwrap().translation;
+                let rows: Vec<(usize, Vec3, Entity)> = pieces
+                    .iter()
+                    .map(|e| (0, world.get::<Piece>(*e).unwrap().at, *e))
+                    .chain(
+                        particles
+                            .iter()
+                            .map(|e| (1, world.get::<BodyHeldParticle>(*e).unwrap().at, *e)),
+                    )
+                    .chain(kids.iter().map(|e| (2, truly_kid(*e), *e)))
+                    .collect();
+                for (kind, truly, e) in rows {
+                    let g = world.get::<GlobalTransform>(e).unwrap();
+                    let drawn = g.translation();
+                    let label = format!("{frame_ms} ms, pet {pet}, t {t}, kind {kind}");
+                    assert!(
+                        depth(drawn) <= nearest - CLEARANCE + 1e-3,
+                        "{label}: drawn at depth {} behind the drawn body's {nearest}",
+                        depth(drawn)
+                    );
+                    assert!(
+                        (drawn - eye).normalize().dot((truly - eye).normalize()) > 1.0 - 1e-6,
+                        "{label}: off its view ray from this frame's eye"
+                    );
+                    assert!(
+                        (g.scale().x - depth(drawn) / depth(truly)).abs() < 1e-4,
+                        "{label}: scale {} is not the depth ratio",
+                        g.scale().x
+                    );
+                    held[kind] += usize::from(drawn.distance(truly) > 1e-3);
+                    checked[kind] += 1;
+                }
+            }
+        }
+    }
+    // Each kind was held, and the one-by-one holds also left pieces already
+    // in front where they were (a rig is held whole whenever any piece is
+    // deep, as the scatter always reaches behind the body).
+    for kind in 0..3 {
+        assert!(
+            held[kind] > 0,
+            "kind {kind}: none held of {}",
+            checked[kind]
+        );
+    }
+    for kind in 0..2 {
+        assert!(held[kind] < checked[kind], "kind {kind}: every piece held");
+    }
+}
+
+/// A rig held whole is drawn by the one ratio that holds its deepest piece:
+/// every piece on its own ray at that same ratio, the deepest exactly the
+/// clearance in front of the body, the rest nearer; and a rig with every
+/// piece already in front is left where it is, at scale 1.
+#[test]
+fn a_whole_rig_is_held_by_its_deepest_piece() {
+    let root = Vec3::new(1.0, 1.0, 0.0);
+    let cam = orbit(root, 0.675, 60.0, 0.4);
+    let (eye, forward) = (cam.translation, cam.forward().as_vec3());
+    let view = Some(arenasim::states::play_match::HoldView::of(&cam));
+    let depth = |q: Vec3| (q - eye).dot(forward);
+    let body = body_capsule(root, false);
+    let nearest = body_nearest(&cam, root, false) - CLEARANCE;
+    let pieces: Vec<Vec3> = (0..24u32).map(|s| scatter(root, s)).collect();
+    let deepest = pieces.iter().map(|p| depth(*p)).fold(f32::MIN, f32::max);
+    assert!(deepest > nearest, "the scatter reaches behind the body");
+    let (drawn, k) = held_whole(view, root, pieces.clone(), body);
+    assert!((k - nearest / deepest).abs() < 1e-5, "k {k}");
+    assert!((drawn - (eye + (root - eye) * k)).length() < 1e-4);
+    for p in &pieces {
+        let at = eye + (p - eye) * k;
+        assert!(depth(at) <= nearest + 1e-3);
+    }
+    // In front already: a cluster a yard in front of the body's nearest point.
+    let front: Vec<Vec3> = (0..8)
+        .map(|i| eye + forward * (nearest - 1.0) + Vec3::X * i as f32 * 0.1)
+        .collect();
+    assert_eq!(held_whole(view, root, front, body), (root, 1.0));
+    // With no camera, nothing is held.
+    assert_eq!(held_whole(None, root, pieces, body), (root, 1.0));
 }
