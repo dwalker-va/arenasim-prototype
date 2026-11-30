@@ -1591,10 +1591,23 @@ fn a_cast_bars_hands_go_with_their_caster() {
                         .current_health = 0.0;
                 }
                 "sheeped" => {
+                    // The sheep as the sim lands it: its aura, and the
+                    // marker its body swap sets.
                     h.app
                         .world_mut()
                         .entity_mut(caster)
                         .insert(PolymorphedVisual);
+                    h.app
+                        .world_mut()
+                        .get_mut::<ActiveAuras>(caster)
+                        .unwrap()
+                        .auras
+                        .push(Aura {
+                            effect_type: AuraType::Polymorph,
+                            duration: 8.0,
+                            ability_name: "Polymorph".into(),
+                            ..Default::default()
+                        });
                 }
                 _ => {}
             }

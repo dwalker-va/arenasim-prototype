@@ -2047,32 +2047,52 @@ pub fn billboard_heal_cast_glows(
     }
 }
 
-/// Despawn hand rigs whose cast silently went away with no `CastEnding`
-/// marker — caster death, match end, entity teardown — and rigs whose
-/// `CastingState` sits in its interrupted-display window (the state lingers
-/// for HUD feedback, but the hand glow stops DEAD at the interrupt, not half
-/// a second later). Flare-phase rigs own their remaining lifetime; the
-/// update system retires them.
+/// Whether a caster still has the hands its cast-hand rigs ride: it is
+/// alive, it is not a sheep (the sheep body has no hands) and it is not held
+/// in a Cyclone. A cycloned unit is lifted and spun out of the fight, its cast
+/// stopped and no cast possible while it is held, so a launch it had begun
+/// stops with it, as on a sheep.
 ///
-/// A Shadow rig plays on for up to [`heal_cast_flare_secs`] after its cast,
-/// long enough to outlast its caster: it goes the frame its caster is dead
-/// or polymorphed (the sheep has no hands), in any phase.
+/// Read from the sim's auras, never from a render marker: the sheep is a
+/// Polymorph aura on a live unit, the predicate `update_polymorph_visuals`
+/// draws the sheep from. Its `PolymorphedVisual` marker comes off by a
+/// deferred command in a system unordered against the hands, so a break that
+/// takes the Polymorph off as its own hands flash (the Medallion, Divine
+/// Shield) would otherwise read as a sheep for a frame and lose its launch.
+///
+/// The one rule every hand family ends on, whatever its phase
+/// ([`cleanup_heal_cast_glows`]); a stun or a fear leaves the hands alone.
+pub fn caster_keeps_its_hands(combatant: &Combatant, auras: Option<&ActiveAuras>) -> bool {
+    let held_by =
+        |effect: AuraType| auras.is_some_and(|a| a.auras.iter().any(|au| au.effect_type == effect));
+    combatant.is_alive() && !held_by(AuraType::Polymorph) && !held_by(AuraType::Cyclone)
+}
+
+/// Despawn every hand rig, of every family and in any phase, the frame its
+/// caster no longer has hands ([`caster_keeps_its_hands`]: dead, a sheep,
+/// cycloned) or no longer exists. A launch can outlive its cast by up to
+/// [`heal_cast_flare_secs`] (2.2 s for the Shadow hands), long enough to
+/// outlast its caster, so the rule is not left to the cast's own end.
+///
+/// Also despawn loop rigs whose cast silently went away with no `CastEnding`
+/// marker — match end, entity teardown — and loop rigs whose `CastingState`
+/// sits in its interrupted-display window (the state lingers for HUD
+/// feedback, but the hand glow stops DEAD at the interrupt, not half a second
+/// later). Otherwise flare-phase rigs own their remaining lifetime; the
+/// update system retires them.
 pub fn cleanup_heal_cast_glows(
     mut commands: Commands,
     rigs: Query<(Entity, &HealCastHand)>,
     cast_states: Query<&CastingState>,
-    casters: Query<(&Combatant, Has<PolymorphedVisual>)>,
+    casters: Query<(&Combatant, Option<&ActiveAuras>)>,
 ) {
     for (rig_entity, rig) in rigs.iter() {
-        if rig.kind == HealCastKind::Shadow {
-            let handless = match casters.get(rig.caster) {
-                Ok((combatant, sheep)) => !combatant.is_alive() || sheep,
-                Err(_) => true,
-            };
-            if handless {
-                commands.entity(rig_entity).despawn();
-                continue;
-            }
+        let keeps_hands = casters
+            .get(rig.caster)
+            .is_ok_and(|(combatant, auras)| caster_keeps_its_hands(combatant, auras));
+        if !keeps_hands {
+            commands.entity(rig_entity).despawn();
+            continue;
         }
         if !matches!(rig.phase, HealCastPhase::Loop) {
             continue;
