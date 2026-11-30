@@ -6,8 +6,10 @@
 //! it (a hard cast's landing, or an instant's flash alone). Whatever the
 //! family and the phase, the rig goes the frame its caster dies, is
 //! polymorphed (the sheep has no hands), is cycloned (lifted out of the
-//! fight, its cast stopped) or is despawned: `caster_keeps_its_hands`, asked
-//! by `cleanup_heal_cast_glows` of every rig.
+//! fight, its cast stopped) or is despawned: `caster_keeps_its_hands`, read
+//! from the caster's auras and asked by `cleanup_heal_cast_glows` of every
+//! rig. A sheep broken by its own hands' cast (the Medallion, Divine Shield)
+//! keeps the launch, on the real break chain.
 //!
 //! Each case is staged so the rule is the only thing that can end it: a loop
 //! keeps its `CastingState` (the cast's own end would otherwise stop it), and
@@ -20,18 +22,26 @@ use std::time::Duration;
 use bevy::prelude::*;
 use bevy::time::TimeUpdateStrategy;
 
+use arenasim::combat::log::CombatLog;
 use arenasim::states::play_match::abilities::AbilityType;
 use arenasim::states::play_match::ability_config::AbilityDefinitions;
 use arenasim::states::play_match::components::{
     ActiveAuras, Aura, AuraType, CastEnding, CastEndingKind, CastingState, Combatant,
-    HealCastBurstMote, HealCastHand, HealCastKind, HealCastLeaf, HealCastPhase, HealCastPiece,
-    InstantAbilityFired, LandedCast, PolymorphedVisual, VisualBody,
+    DivineShieldPending, HealCastBurstMote, HealCastHand, HealCastKind, HealCastLeaf,
+    HealCastPhase, HealCastPiece, InstantAbilityFired, LandedCast, OriginalMesh, PlayMatchEntity,
+    PolymorphedVisual, VisualBody,
 };
+use arenasim::states::play_match::equipment::ItemId;
+use arenasim::states::play_match::on_use_items::{
+    OnUseConfig, OnUseCooldown, OnUseEffect, OnUsePending,
+};
+use arenasim::states::play_match::systems::process_divine_shield;
 use arenasim::states::play_match::{
     billboard_heal_cast_glows, caster_keeps_its_hands, cleanup_heal_cast_glows,
     consume_cast_ending_signals, consume_heal_cast_endings, heal_cast_flare_secs,
-    spawn_heal_cast_glows, spawn_instant_cast_hands, update_heal_cast_glows,
-    update_heal_cast_posture,
+    process_on_use_items, spawn_divine_shield_cast_hands, spawn_heal_cast_glows,
+    spawn_instant_cast_hands, spawn_medallion_breaks, update_heal_cast_glows,
+    update_heal_cast_posture, update_polymorph_visuals,
 };
 use arenasim::CharacterClass;
 
@@ -375,56 +385,233 @@ fn every_family_is_staged() {
     }
 }
 
-/// A stunned caster keeps its launch: the rule is about hands, not crowd
-/// control, and a stunned body still has them.
+/// A held caster keeps its launch: the rule is about hands, not crowd
+/// control, and a stunned or feared body still has them. Each hold is paired
+/// with its control, a Polymorph, which ends the same launch.
 #[test]
-fn a_stunned_caster_keeps_its_launch() {
-    let (mut h, caster) = staged(
-        HealCastKind::Holy,
-        CharacterClass::Priest,
-        AbilityType::PowerWordShield,
-        Stage::Flash,
-    );
-    h.app
-        .world_mut()
-        .get_mut::<ActiveAuras>(caster)
-        .unwrap()
-        .auras
-        .push(Aura {
-            effect_type: AuraType::Stun,
-            duration: 4.0,
-            ability_name: "Hammer of Justice".into(),
-            ..Default::default()
-        });
-    h.tick(1);
-    assert_eq!(h.rigs().len(), 2, "a stun leaves the hands alone");
+fn a_stunned_or_feared_caster_keeps_its_launch() {
+    for (hold, keeps) in [
+        (AuraType::Stun, true),
+        (AuraType::Fear, true),
+        (AuraType::Polymorph, false),
+    ] {
+        let (mut h, caster) = staged(
+            HealCastKind::Holy,
+            CharacterClass::Priest,
+            AbilityType::PowerWordShield,
+            Stage::Flash,
+        );
+        h.app
+            .world_mut()
+            .get_mut::<ActiveAuras>(caster)
+            .unwrap()
+            .auras
+            .push(Aura {
+                effect_type: hold,
+                duration: 4.0,
+                ..Default::default()
+            });
+        h.tick(1);
+        let want = if keeps { 2 } else { 0 };
+        assert_eq!(h.rigs().len(), want, "{hold:?}");
+    }
 }
 
-/// The rule itself: alive, not a sheep, not cycloned. A Cyclone on a corpse
-/// (aura processing skips the dead) is still no hands.
+/// The rule itself: alive, not a sheep, not cycloned, all read from the
+/// auras. A Cyclone on a corpse (aura processing skips the dead) is still no
+/// hands.
 #[test]
 fn the_rule_is_alive_unsheeped_and_uncycloned() {
     let alive = Combatant::new(0, 0, CharacterClass::Priest);
     let mut dead = Combatant::new(0, 0, CharacterClass::Priest);
     dead.current_health = 0.0;
-    let cyclone = ActiveAuras {
+    let on = |effect_type: AuraType| ActiveAuras {
         auras: vec![Aura {
-            effect_type: AuraType::Cyclone,
+            effect_type,
             duration: 6.0,
             ..Default::default()
         }],
     };
-    let stun = ActiveAuras {
-        auras: vec![Aura {
-            effect_type: AuraType::Stun,
-            duration: 4.0,
-            ..Default::default()
-        }],
-    };
-    assert!(caster_keeps_its_hands(&alive, false, None));
-    assert!(caster_keeps_its_hands(&alive, false, Some(&stun)));
-    assert!(!caster_keeps_its_hands(&dead, false, None));
-    assert!(!caster_keeps_its_hands(&alive, true, None));
-    assert!(!caster_keeps_its_hands(&alive, false, Some(&cyclone)));
-    assert!(!caster_keeps_its_hands(&dead, false, Some(&cyclone)));
+    assert!(caster_keeps_its_hands(&alive, None));
+    assert!(caster_keeps_its_hands(&alive, Some(&on(AuraType::Stun))));
+    assert!(caster_keeps_its_hands(&alive, Some(&on(AuraType::Fear))));
+    assert!(!caster_keeps_its_hands(&dead, None));
+    assert!(!caster_keeps_its_hands(
+        &alive,
+        Some(&on(AuraType::Polymorph))
+    ));
+    assert!(!caster_keeps_its_hands(
+        &alive,
+        Some(&on(AuraType::Cyclone))
+    ));
+    assert!(!caster_keeps_its_hands(&dead, Some(&on(AuraType::Cyclone))));
+}
+
+// ── A sheep broken by its own hands' cast ───────────────────────────────────
+//
+// The Medallion's break and Divine Shield flash the Holy launch as they take
+// the Polymorph off. On the real chain the hands are read just before the
+// break resolves (FixedUpdate), and `update_polymorph_visuals` takes the
+// sheep's `PolymorphedVisual` marker off by a deferred command in Update, in
+// no order against `cleanup_heal_cast_glows`. This harness runs the cleanup
+// BEFORE the body swap, the order in which the marker is still on as the
+// hands are judged, so a rule that read the marker would lose the launch.
+
+/// How the sheep is broken.
+#[derive(Clone, Copy, Debug)]
+enum Break {
+    Medallion,
+    DivineShield,
+}
+
+fn medallion() -> OnUseConfig {
+    OnUseConfig {
+        effect: OnUseEffect::CcBreak,
+        cooldown: OnUseCooldown::OncePerMatch,
+        price: Some(24.0),
+        magnitude: 0.0,
+        duration: 0.0,
+        heal_over_time: None,
+    }
+}
+
+/// A sheeped `class` caster on the real break chain: the sheep's body swap
+/// has run and its marker is on.
+fn sheep_on_the_break_chain(class: CharacterClass) -> (App, Entity) {
+    let mut app = App::new();
+    app.add_plugins((
+        MinimalPlugins,
+        bevy::asset::AssetPlugin::default(),
+        bevy::transform::TransformPlugin,
+    ));
+    app.init_asset::<Mesh>();
+    app.init_asset::<StandardMaterial>();
+    app.init_asset::<Image>();
+    app.insert_resource(TimeUpdateStrategy::ManualDuration(TICK));
+    app.insert_resource(AbilityDefinitions::default());
+    app.init_resource::<CombatLog>();
+    app.add_systems(
+        Update,
+        (
+            // FixedUpdate: the hands read each break's pending, then the
+            // break resolves.
+            spawn_divine_shield_cast_hands,
+            process_divine_shield,
+            spawn_medallion_breaks,
+            process_on_use_items,
+            // Update: the hands, then the sheep's body swap.
+            update_heal_cast_glows,
+            cleanup_heal_cast_glows,
+            update_polymorph_visuals,
+        )
+            .chain(),
+    );
+    let mesh = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(Capsule3d::new(0.5, 1.5));
+    let material = app
+        .world_mut()
+        .resource_mut::<Assets<StandardMaterial>>()
+        .add(StandardMaterial::default());
+    let caster = app
+        .world_mut()
+        .spawn((
+            Combatant::new(0, 0, class),
+            ActiveAuras {
+                auras: vec![Aura {
+                    effect_type: AuraType::Polymorph,
+                    duration: 8.0,
+                    break_on_damage_threshold: -1.0,
+                    ability_name: "Polymorph".into(),
+                    ..Default::default()
+                }],
+            },
+            Transform::from_translation(Vec3::new(0.0, 1.0, 0.0)),
+            PlayMatchEntity,
+        ))
+        .id();
+    let body = app
+        .world_mut()
+        .spawn((
+            Mesh3d(mesh.clone()),
+            MeshMaterial3d(material),
+            OriginalMesh(mesh),
+            VisualBody { rest_y: 0.0 },
+            Transform::default(),
+        ))
+        .id();
+    app.world_mut().entity_mut(caster).add_child(body);
+    for _ in 0..3 {
+        app.update();
+    }
+    assert!(
+        app.world().get::<PolymorphedVisual>(caster).is_some(),
+        "the sheep is drawn"
+    );
+    (app, caster)
+}
+
+fn hand_count(app: &mut App) -> usize {
+    let mut q = app.world_mut().query::<&HealCastHand>();
+    q.iter(app.world()).count()
+}
+
+/// A sheep broken by the Medallion, or by Divine Shield, keeps the Holy
+/// launch its break flashes, from the frame of the break until the launch has
+/// played out: the break takes the Polymorph off, so the caster has its hands
+/// back, whatever the sheep's marker says that frame. Each is paired with its
+/// control, the same sheep left unbroken, which draws no hands.
+#[test]
+fn a_sheep_broken_by_its_own_cast_keeps_its_launch() {
+    for broken in [Break::Medallion, Break::DivineShield] {
+        let class = match broken {
+            Break::Medallion => CharacterClass::Mage,
+            Break::DivineShield => CharacterClass::Paladin,
+        };
+        let (mut control, _) = sheep_on_the_break_chain(class);
+        control.update();
+        assert_eq!(hand_count(&mut control), 0, "{broken:?}: control");
+
+        let (mut app, caster) = sheep_on_the_break_chain(class);
+        match broken {
+            Break::Medallion => {
+                app.world_mut().spawn(OnUsePending {
+                    wearer: caster,
+                    item: ItemId::MedallionOfTheAlliance,
+                    item_name: "Medallion of the Alliance".into(),
+                    config: medallion(),
+                });
+            }
+            Break::DivineShield => {
+                app.world_mut().spawn(DivineShieldPending {
+                    caster,
+                    caster_team: 0,
+                    caster_slot: 0,
+                    caster_class: CharacterClass::Paladin,
+                });
+            }
+        }
+        app.update();
+        let polymorphed = app.world().get::<ActiveAuras>(caster).is_some_and(|a| {
+            a.auras
+                .iter()
+                .any(|au| au.effect_type == AuraType::Polymorph)
+        });
+        assert!(!polymorphed, "{broken:?}: the break took the Polymorph off");
+        assert_eq!(
+            hand_count(&mut app),
+            2,
+            "{broken:?}: the frame of the break"
+        );
+        // Inside the Holy launch's 0.45 s.
+        for frame in 0..10 {
+            app.update();
+            assert_eq!(hand_count(&mut app), 2, "{broken:?}: frame {frame} after");
+        }
+        assert!(
+            app.world().get::<PolymorphedVisual>(caster).is_none(),
+            "{broken:?}: the sheep is drawn no longer"
+        );
+    }
 }
