@@ -302,33 +302,77 @@ fn befall(h: &mut Harness, caster: Entity, fate: Fate) {
     }
 }
 
-/// Every family, in every phase it plays, ends the frame its caster dies, is
-/// sheeped, is cycloned or is despawned — pieces, leaves and launch motes
-/// with it — and the control keeps both hands.
-#[test]
-fn every_hand_family_ends_with_its_casters_hands() {
-    let mut staged_cases = 0;
-    for kind in KINDS {
-        for &(class, ability, stage) in cases(kind) {
-            for fate in FATES {
-                let label = format!("{kind:?} {ability:?} {stage:?} {fate:?}");
-                let (mut h, caster) = staged(kind, class, ability, stage);
-                befall(&mut h, caster, fate);
-                h.tick(1);
-                if fate == Fate::Control {
-                    assert_eq!(h.rigs().len(), 2, "{label}: the control keeps its hands");
-                    continue;
-                }
-                assert_eq!(h.rigs(), vec![], "{label}: the hands go");
-                assert_eq!(h.count::<HealCastPiece>(), 0, "{label}: pieces");
-                assert_eq!(h.count::<HealCastLeaf>(), 0, "{label}: leaves");
-                assert_eq!(h.count::<HealCastBurstMote>(), 0, "{label}: launch motes");
-                staged_cases += 1;
+/// Every case of `kind`, in every phase it plays, ends the frame its caster
+/// dies, is sheeped, is cycloned or is despawned — pieces, leaves and launch
+/// motes with it — and the control keeps both hands. Returns how many cases
+/// were staged and ended.
+fn ends_with_its_casters_hands(kind: HealCastKind) -> usize {
+    let mut ended = 0;
+    for &(class, ability, stage) in cases(kind) {
+        for fate in FATES {
+            let label = format!("{kind:?} {ability:?} {stage:?} {fate:?}");
+            let (mut h, caster) = staged(kind, class, ability, stage);
+            befall(&mut h, caster, fate);
+            h.tick(1);
+            if fate == Fate::Control {
+                assert_eq!(h.rigs().len(), 2, "{label}: the control keeps its hands");
+                continue;
             }
+            assert_eq!(h.rigs(), vec![], "{label}: the hands go");
+            assert_eq!(h.count::<HealCastPiece>(), 0, "{label}: pieces");
+            assert_eq!(h.count::<HealCastLeaf>(), 0, "{label}: leaves");
+            assert_eq!(h.count::<HealCastBurstMote>(), 0, "{label}: launch motes");
+            ended += 1;
         }
     }
-    // 12 staged casts, four fates each.
-    assert_eq!(staged_cases, 12 * 4, "every case was staged and ended");
+    ended
+}
+
+/// The Holy hands: Flash Heal's loop and its launch, Power Word: Shield's
+/// flash.
+#[test]
+fn the_holy_hands_end_with_their_caster() {
+    assert_eq!(ends_with_its_casters_hands(HealCastKind::Holy), 3 * 4);
+}
+
+/// The Nature hands: Lesser Healing Wave's loop and its launch jet,
+/// Rejuvenation's flash.
+#[test]
+fn the_nature_hands_end_with_their_caster() {
+    assert_eq!(ends_with_its_casters_hands(HealCastKind::Nature), 3 * 4);
+}
+
+/// The Arcane hands: Moonfire's flash.
+#[test]
+fn the_arcane_hands_end_with_their_caster() {
+    assert_eq!(ends_with_its_casters_hands(HealCastKind::Arcane), 4);
+}
+
+/// The Frost hands: Ice Barrier's flash.
+#[test]
+fn the_frost_hands_end_with_their_caster() {
+    assert_eq!(ends_with_its_casters_hands(HealCastKind::Frost), 4);
+}
+
+/// The instant Holy flash: Holy Nova's.
+#[test]
+fn the_instant_holy_flash_ends_with_its_caster() {
+    assert_eq!(ends_with_its_casters_hands(HealCastKind::HolyFlash), 4);
+}
+
+/// The Shadow hands: Mind Blast's loop, Shadow Bolt's launch, Shadow Word:
+/// Pain's flash.
+#[test]
+fn the_shadow_hands_end_with_their_caster() {
+    assert_eq!(ends_with_its_casters_hands(HealCastKind::Shadow), 3 * 4);
+}
+
+/// Each family above is one of these, and each has a case.
+#[test]
+fn every_family_is_staged() {
+    for kind in KINDS {
+        assert!(!cases(kind).is_empty(), "{kind:?}");
+    }
 }
 
 /// A stunned caster keeps its launch: the rule is about hands, not crowd
