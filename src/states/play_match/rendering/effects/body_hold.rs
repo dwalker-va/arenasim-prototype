@@ -297,6 +297,13 @@ impl RenderedBody {
     pub fn centre(&self) -> Vec3 {
         self.unit.transform_point(self.local.translation)
     }
+
+    /// The point at `local` in the drawn body's own frame (a socket such as
+    /// a spell hand), where the body stands this frame: turned with the unit
+    /// and moved and leaned with its `VisualBody`.
+    pub fn on_body(&self, local: Vec3) -> Vec3 {
+        self.unit.transform_point(self.local.transform_point(local))
+    }
 }
 
 /// Everything a hold reads: the camera and every unit's rendered body.

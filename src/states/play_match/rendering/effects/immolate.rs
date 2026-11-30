@@ -2,7 +2,7 @@ use bevy::color::LinearRgba;
 use bevy::pbr::NotShadowCaster;
 use bevy::prelude::*;
 
-use super::body_hold::COMBATANT_BODY_RADIUS;
+use super::body_hold::{held_whole, BodyHold, HoldDisjoint, COMBATANT_BODY_RADIUS};
 use super::dot_state::{has_dot_state, DotStateOn, DotStateVisual};
 use super::spell_bolts::soft_dot_texture;
 use super::warlock_dots::{dot_anchor, dot_stature};
@@ -56,6 +56,15 @@ use crate::states::play_match::components::*;
 //    upright from any camera.
 // 3. **Crown height.** The client's crown bone sits 1.84 above its base; the
 //    capsule's crown is `CROWN_Y` above its transform.
+//
+// ## Placement
+//
+// The rig rides the victim's DRAWN body (`body_hold.rs`), in `BodyPlacement`
+// ([`place_immolate_burns`]): it stands at the rest pose's feet moved by the
+// drawn body's offset ([`burn_anchor`]), and the whole fire is held in front
+// of that body ([`held_whole`]), so the licks climbing its far side are drawn
+// over it rather than buried in the transparent sort — the benches draw every
+// lick over the body.
 //
 // ## Channel budget
 //
@@ -138,9 +147,10 @@ const EMBER_EMISSIVE: f32 = 2.4;
 const FLOOR_CLEARANCE: f32 = 0.02;
 
 /// One burning victim's emitter rig: a top-level entity parked at the
-/// victim's feet, parent of every lick and ember it emits (so the fire moves
-/// with a running victim). Lives exactly as long as an Immolate DoT routed to
-/// [`DotStateVisual::ImmolateBurn`] is on a living victim.
+/// victim's drawn feet ([`place_immolate_burns`]), parent of every lick and
+/// ember it emits (so the fire moves with a running victim). Lives exactly as
+/// long as an Immolate DoT routed to [`DotStateVisual::ImmolateBurn`] is on a
+/// living victim.
 #[derive(Component)]
 pub struct ImmolateBurnRig {
     pub target: Entity,
@@ -292,6 +302,7 @@ pub fn spawn_immolate_burns(
             quad: meshes.add(Rectangle::new(1.0, 1.0)),
             sprite: images.add(soft_dot_texture()),
         });
+        let is_pet = pet.is_some();
         commands.spawn((
             ImmolateBurnRig {
                 target: entity,
@@ -303,7 +314,7 @@ pub fn spawn_immolate_burns(
                 sprite: assets.sprite.clone(),
             },
             DotStateOn::new(entity, DotStateVisual::ImmolateBurn),
-            Transform::from_translation(feet_anchor(transform.translation, pet.is_some())),
+            Transform::from_translation(feet_anchor(transform.translation, is_pet)),
             Visibility::default(),
             PlayMatchEntity,
         ));
@@ -317,27 +328,38 @@ pub fn feet_anchor(translation: Vec3, is_pet: bool) -> Vec3 {
     at.with_y(at.y.max(FLOOR_CLEARANCE))
 }
 
-/// Follow the victim and emit both streams: licks on a ring just outside the
-/// body at the feet, embers off a small plane at the crown.
+/// The burn's anchor for a unit whose sim root is `sim` and whose drawn
+/// body stands as one at `drawn` would at rest (`body_hold::rendered_root`):
+/// the rest pose's feet, kept off the floor ([`feet_anchor`]), moved with
+/// the drawn body. The floor clamp is the rest pose's, so the whole fire
+/// rides the body rigidly — a bob, a swing step or a Cyclone lift carries
+/// every lick and ember with it — and the crown stands at the same place in
+/// the rig's frame whatever the body does.
+pub fn burn_anchor(sim: Vec3, drawn: Vec3, is_pet: bool) -> Vec3 {
+    feet_anchor(sim, is_pet) + (drawn - sim)
+}
+
+/// Emit both streams: licks on a ring just outside the body at the feet,
+/// embers off a small plane at the crown. The rig stands on the drawn feet
+/// in [`place_immolate_burns`].
 pub fn animate_immolate_burns(
     mut commands: Commands,
     time: Res<Time>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    mut rigs: Query<(Entity, &mut ImmolateBurnRig, &mut Transform)>,
-    targets: Query<(&Transform, Option<&Pet>), (With<Combatant>, Without<ImmolateBurnRig>)>,
+    mut rigs: Query<(Entity, &mut ImmolateBurnRig)>,
+    targets: Query<(&Transform, Has<Pet>), With<Combatant>>,
 ) {
     let dt = time.delta_secs();
-    for (entity, mut rig, mut transform) in rigs.iter_mut() {
+    for (entity, mut rig) in rigs.iter_mut() {
         rig.age += dt;
-        let Ok((target, pet)) = targets.get(rig.target) else {
+        let Ok((target, is_pet)) = targets.get(rig.target) else {
             continue;
         };
-        let is_pet = pet.is_some();
-        let feet = feet_anchor(target.translation, is_pet);
-        transform.translation = feet;
         let stature = dot_stature(is_pet);
-        // The crown, expressed in the rig's (feet-anchored) local frame.
-        let crown = dot_anchor(CROWN_Y, target.translation, is_pet) - feet;
+        // The crown, in the rig's frame: the rest pose's, which the drawn
+        // body's offset leaves where it is (`burn_anchor`).
+        let crown = dot_anchor(CROWN_Y, target.translation, is_pet)
+            - feet_anchor(target.translation, is_pet);
 
         rig.flame_carry += FLAME_RATE * IMMOLATE_FLAME_RATE_SCALE * dt;
         while rig.flame_carry >= 1.0 {
@@ -478,26 +500,46 @@ pub fn age_immolate_sparks(
     }
 }
 
-/// Turn every spark to face the camera about the VERTICAL axis only, so the
-/// upward stretch of a lick or ember stays upright from any angle. The rig is
-/// unrotated, so a child's local yaw is its world yaw.
-pub fn billboard_immolate_sparks(
-    camera: Query<&GlobalTransform, With<Camera3d>>,
-    rigs: Query<(&Transform, &Children), (With<ImmolateBurnRig>, Without<ImmolateSpark>)>,
-    mut sparks: Query<&mut Transform, (With<ImmolateSpark>, Without<ImmolateBurnRig>)>,
+/// `BodyPlacement` (PostUpdate): stand each burn at its victim's DRAWN feet
+/// ([`burn_anchor`], `body_hold.rs`); turn every spark to face the camera about the VERTICAL axis only, so the upward
+/// stretch of a lick or ember stays upright from any angle; and draw the
+/// whole rig held in front of the drawn body ([`held_whole`]) — the licks
+/// climbing the far side of the body are drawn over it, not buried in its
+/// sort. The rig is unrotated, so a child's local yaw is its world yaw.
+#[allow(clippy::type_complexity)]
+pub fn place_immolate_burns(
+    hold: BodyHold,
+    mut rigs: Query<
+        (&ImmolateBurnRig, &mut Transform, Option<&Children>),
+        (Without<ImmolateSpark>, HoldDisjoint),
+    >,
+    mut sparks: Query<
+        &mut Transform,
+        (With<ImmolateSpark>, Without<ImmolateBurnRig>, HoldDisjoint),
+    >,
 ) {
-    let Some(cam) = camera.iter().next() else {
-        return;
-    };
-    let cam = cam.translation();
-    for (rig, children) in rigs.iter() {
-        for child in children.iter() {
-            if let Ok(mut part) = sparks.get_mut(child) {
-                let to_cam = cam - (rig.translation + part.translation);
+    let view = hold.view();
+    for (rig, mut transform, children) in rigs.iter_mut() {
+        let Some(body) = hold.body(rig.target) else {
+            continue;
+        };
+        let feet = burn_anchor(body.unit.translation, body.root, body.is_pet);
+        let mut truly: Vec<Vec3> = Vec::new();
+        for child in children.into_iter().flat_map(|c| c.iter()) {
+            let Ok(mut part) = sparks.get_mut(child) else {
+                continue;
+            };
+            let at = feet + part.translation;
+            if let Some(view) = view {
+                let to_cam = view.eye - at;
                 // A `Rectangle` faces +Z; yaw +Z onto the camera direction.
                 part.rotation = Quat::from_rotation_y(to_cam.x.atan2(to_cam.z));
             }
+            truly.push(at);
         }
+        let (drawn, k) = held_whole(view, feet, truly, body.capsule());
+        transform.translation = drawn;
+        transform.scale = Vec3::splat(k);
     }
 }
 

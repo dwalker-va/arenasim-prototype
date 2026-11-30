@@ -21,6 +21,8 @@
 //!    with Guardian Spirit landed on the Warrior. Its heal is one row in the
 //!    Priest's breakdown, under Guardian Spirit — and in the control, the
 //!    same match with no spirit, where the Warrior dies unsaved, there is none.
+//! 3. **A heal over time's caster with no aura of its own** (AS-521): its
+//!    Rejuvenation's ticks are credited to it, as to one that wears an aura.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -30,7 +32,7 @@ use arenasim::headless::runner::{
 };
 use arenasim::headless::{HeadlessMatchConfig, Stage, Unit};
 use arenasim::states::match_config::CharacterClass;
-use arenasim::states::play_match::components::{Aura, AuraType, Combatant, Pet};
+use arenasim::states::play_match::components::{ActiveAuras, Aura, AuraType, Combatant, Pet};
 use arenasim::states::play_match::talents::{Build, TalentId::*};
 use arenasim::states::play_match::utils::{combat_log_id_for, combatant_id};
 use arenasim::states::play_match::AbilityType;
@@ -62,6 +64,11 @@ struct Finished {
 }
 
 fn run(mut app: App) -> Finished {
+    run_kept(&mut app)
+}
+
+/// [`run`], keeping the app so its world can be read after.
+fn run_kept(app: &mut App) -> Finished {
     for _ in 0..(60 * 60 * 5) {
         app.update();
         if app.world().resource::<HeadlessMatchState>().match_complete {
@@ -423,4 +430,100 @@ fn a_holy_nova_heal_on_a_teammate_is_its_priests() {
     );
     assert!((total - rows).abs() < 1e-3, "HEAL {total}, rows {rows}");
     assert_eq!(unhurt.totals[&warrior], 0.0);
+}
+
+// ---------------------------------------------------------------------------
+// A heal over time's caster with no aura of its own
+// ---------------------------------------------------------------------------
+
+const DRUID: Unit = Unit::new(1, 0);
+const ROGUE: Unit = Unit::new(1, 1);
+
+fn druid_id() -> String {
+    combatant_id(1, 0, CharacterClass::Druid)
+}
+
+/// A Druid with no mana and Innervate on cooldown (so it casts nothing) whose
+/// Rejuvenation is ticking on its hurt Rogue (whose kit puts no aura on its
+/// teammate), a held Mage across the arena. `bare`: the Druid's own
+/// auras (its Mark of the Wild) are taken off as the gates open, so it has no
+/// `ActiveAuras` while the ticks land. Returns the finished match and whether
+/// the Druid still had no `ActiveAuras` at its end.
+fn rejuvenation(bare: bool) -> (Finished, bool) {
+    let config = HeadlessMatchConfig {
+        team1: vec!["Druid".into(), "Rogue".into()],
+        team2: vec!["Mage".into()],
+        random_seed: Some(521),
+        max_duration_secs: 8.0,
+        ..Default::default()
+    };
+    let stage = Stage::new()
+        .place(DRUID, -20.0, 0.0)
+        .place(ROGUE, -15.0, 0.0)
+        .place(MAGE, 30.0, 0.0)
+        .mana(DRUID, 0.0)
+        .health(ROGUE, 0.5)
+        .cooldown(DRUID, AbilityType::Innervate, 300.0)
+        .aura(MAGE, silenced())
+        .aura(
+            MAGE,
+            Aura {
+                effect_type: AuraType::Stun,
+                duration: 300.0,
+                break_on_damage_threshold: -1.0,
+                ability_name: "Staged Stun".into(),
+                ..Default::default()
+            },
+        )
+        .land(ROGUE, AbilityType::Rejuvenation, DRUID);
+    let stage = if bare {
+        stage.world(|world| {
+            let e = DRUID.entity(world);
+            world.entity_mut(e).remove::<ActiveAuras>();
+        })
+    } else {
+        stage
+    };
+    let mut app = build_headless_app_staged(&config, true, None, stage);
+    let finished = run_kept(&mut app);
+    let world = app.world_mut();
+    let druid = DRUID.entity(world);
+    let bare_at_end = world.get::<ActiveAuras>(druid).is_none();
+    (finished, bare_at_end)
+}
+
+/// The Druid's Rejuvenation rows, summed.
+fn rejuvenation_rows(log: &CombatLog) -> f32 {
+    heal_rows(log)
+        .iter()
+        .filter(|(s, _, a, _)| *s == druid_id() && a == "Rejuvenation")
+        .map(|(.., amount)| amount)
+        .sum()
+}
+
+/// A Druid with no aura of its own is credited its Rejuvenation's ticks: its
+/// HEAL total is its rows. The pair, a Druid that keeps its Mark of the
+/// Wild, is credited the same ticks the same way.
+#[test]
+fn a_heal_over_time_is_credited_to_a_caster_with_no_aura() {
+    for bare in [true, false] {
+        let (finished, bare_at_end) = rejuvenation(bare);
+        assert_eq!(
+            bare_at_end,
+            bare,
+            "bare {bare}: the Druid's auras at the end:\n{}",
+            text(&finished.log)
+        );
+        let rows = rejuvenation_rows(&finished.log);
+        assert!(
+            rows > 0.0,
+            "bare {bare}: the Rejuvenation ticked:\n{}",
+            text(&finished.log)
+        );
+        let total = finished.totals[&druid_id()];
+        assert!(
+            (total - rows).abs() < 1e-3,
+            "bare {bare}: the Druid's HEAL total {total} is its Rejuvenation rows {rows}"
+        );
+    }
 }

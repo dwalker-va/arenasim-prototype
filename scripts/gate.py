@@ -47,7 +47,15 @@ every cargo config file cargo would read), is skipped unless `--force`. A run st
 overrun its time budget (`--budget`, 540 s by default so one call fits a
 600 s tool limit), kills one that does, and exits 3: run it again and it
 carries on. Integration targets are recorded one by one, so a cut chunk keeps
-the targets it finished.
+the targets it finished. A cut returns only once cargo's whole process group
+is gone, and then drops the incremental cache of every crate holding an
+unfinished rustc session no rustc owns, which rustc's in-place ThinLTO keys
+may have poisoned (`drop_abandoned_sessions`); the same check runs before
+every run. A `cargo test` whose LINK fails, before any test binary runs, on
+undefined Rust symbols met a poison already published: the workspace's dev
+profile is cleaned and the step run again. One clean per tree and target
+directory, remembered in the record across calls (`--force` does not re-arm
+it); a stale link after it is RED.
 
 **Byte-identity** (`--byte-identity`) builds the base (`--base`; by default
 the `--merged-with` ref itself, else the merge-base of HEAD and `origin/main`;
@@ -167,6 +175,9 @@ class Outcome:
         self.timed_out = timed_out
         self.lines = lines  # [(seconds since start, line)]
         self.duration = duration
+        # Why a link that met a stale incremental cache stayed failed
+        # (`stream_cargo`), as the step's summary; "" for any other outcome.
+        self.stale = ""
 
     @property
     def ok(self):
@@ -194,6 +205,13 @@ class Runner:
     # When set, the process group of the streamed child is written here while
     # it runs, so a later run can reap it if gate.py was SIGKILLed.
     pidfile = None
+
+    def __init__(self):
+        # Made here, never on first use: byte-identity streams from several
+        # threads at once, and two threads making the table each made their
+        # own, so a child went missing from the pidfile.
+        self._children = {}
+        self._children_lock = threading.Lock()
 
     def capture(self, cmd, cwd, env=None):
         """Run to completion; return (rc, stdout, stderr) as text."""
@@ -254,8 +272,6 @@ class Runner:
         file lists every live one, one `pgid<TAB>start` line each, rewritten
         whole under a lock.
         """
-        if "_children" not in self.__dict__:
-            self._children, self._children_lock = {}, threading.Lock()
         with self._children_lock:
             if started is None:
                 self._children.pop(pgid, None)
@@ -308,10 +324,33 @@ class Runner:
                     break
                 except subprocess.TimeoutExpired:
                     continue
+            # cargo is gone; its rustc may not be yet. Return only once the
+            # whole group is, so what the cut left can be read as abandoned.
+            group_gone(proc.pid)
             log.write("[gate] killed after %.0fs (time budget)\n" % (timeout or 0))
         rc = proc.wait()
         reader.join(timeout=5)
         return Outcome(rc, timed_out, lines, time.monotonic() - start)
+
+
+def group_gone(pgid, wait=10.0):
+    """Wait until process group `pgid` has no member, SIGKILLing what lingers.
+
+    Returns whether it emptied within `wait` seconds.
+    """
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            os.killpg(pgid, 0)
+        except OSError:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            return True
+        time.sleep(0.05)
 
 
 class GateError(Exception):
@@ -710,6 +749,7 @@ def step_current(st, tc, lock, envs):
 
 
 def cargo_metadata(runner, repo_path, env=None):
+    """(target directory, {test target: its source}, [workspace packages])."""
     rc, out, err = runner.capture(
         ["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"],
         cwd=repo_path,
@@ -725,7 +765,193 @@ def cargo_metadata(runner, repo_path, env=None):
             if t["kind"] != ["test"] or t.get("test") is False or t.get("required-features"):
                 continue
             targets[t["name"]] = os.path.relpath(t["src_path"], root)
-    return meta["target_directory"], targets
+    packages = sorted(p["name"] for p in meta["packages"] if p.get("name"))
+    return meta["target_directory"], targets, packages
+
+
+# ---------------------------------------------------------------------------
+# the incremental cache a cut can poison
+# ---------------------------------------------------------------------------
+#
+# rustc opens an incremental session by hard-linking every file of the last
+# finished session into a new `s-*-working` directory, then rewrites
+# `thin-lto-past-keys.bin` IN PLACE -- through the link, so into the finished
+# session as well. A rustc killed before it finishes (a budget cut, a signal)
+# leaves that finished session holding the killed run's ThinLTO keys beside
+# its own older objects. The next build starts from it, judges objects
+# reusable that the keys no longer describe, and links codegen units of two
+# different builds: undefined Rust symbols, or, where every symbol resolves, a
+# binary that can carry another tree's code. rustc publishes a session before
+# it links, so that build's failure is published too, and every build after it
+# reuses the same mixed objects.
+#
+# The killed session stays on disk, `s-*-working` with its lock free, until the
+# next rustc garbage-collects it; while it is there it names the crate whose
+# cache may be poisoned. A rustc that stopped on a compile error leaves the
+# same thing, harmlessly (it never reached codegen), and is not told apart: the
+# drop costs that crate its cache, nothing more. So the whole incremental
+# directory of every crate holding an unfinished session no rustc owns is
+# dropped right after a cut and before every run (`drop_abandoned_sessions`),
+# and a link that meets an already-published poison is healed once per tree
+# and target directory (`stale_rust_symbols`, `RunContext.stream_cargo`).
+
+CARGO_LOCK_WAIT_SECS = 10.0
+# rustc's own report of a failed link, and what ends it.
+LINK_FAILED_RE = re.compile(r"^error: linking with `[^`]+` failed")
+LINK_REPORT_END_RE = re.compile(r"^(?:error|warning)(?:\[E\d+\])?: ")
+# The line cargo prints as a test binary starts: everything after it is test
+# output, which can print anything at all.
+TESTS_START_RE = re.compile(r"^\s*(?:Running |Doc-tests )")
+# The name the linker reports undefined, the whole line: ld64's and GNU ld's.
+UNDEFINED_RE = re.compile(
+    r"""^\s+"(?P<a>[^"]+)", referenced from:\s*$|undefined reference to `(?P<b>[^`']+)'\s*$""")
+# Names rustc alone defines and references: no source can leave one undefined,
+# only objects from two builds. A v0-mangled path, which always holds a crate
+# root `Cs<disambiguator>_<len><name>` (ld64 adds an underscore; a `.llvm.<n>`
+# promotion may follow); one of rustc's `anon.<hash>.<n>` constants, promoted;
+# or a legacy-mangled path, ending in its `17h<hash>E`. A C or other native
+# name (`_RC4`, `_RNG_init`), which a missing library or a bad `extern`
+# leaves, is none of them.
+RUST_SYMBOL_RE = re.compile(
+    r"^_?_R[0-9A-Za-z_]*?Cs[0-9A-Za-z]+_\d"
+    r"|^_?anon\.[0-9a-f]{32}\.\d+\.llvm\.\d+$"
+    r"|^_?_ZN.*17h[0-9a-f]{16}E(?:\.llvm\.\d+)?$")
+
+
+def stale_rust_symbols(lines):
+    """The undefined Rust symbols rustc's own link failures name, once each.
+
+    Read only from inside an `error: linking with ... failed` report, and only
+    before the first test binary starts: a test that prints a linker's words
+    is test output, never a link that failed.
+    """
+    found = []
+    in_link = False
+    for _, raw in lines:
+        ln = clean(raw)
+        if TESTS_START_RE.match(ln):
+            break
+        if LINK_FAILED_RE.match(ln):
+            in_link = True
+            continue
+        if LINK_REPORT_END_RE.match(ln):
+            in_link = False
+            continue
+        if not in_link:
+            continue
+        m = UNDEFINED_RE.search(ln)
+        if m:
+            sym = m.group("a") or m.group("b")
+            if RUST_SYMBOL_RE.search(sym) and sym not in found:
+                found.append(sym)
+    return found
+
+
+def short_symbol(sym, keep=60):
+    """A mangled name's tail: the instantiating crate, and a `.llvm.<n>`."""
+    return sym if len(sym) <= keep else "..." + sym[-keep:]
+
+
+def stale_summary(symbols, cleaned_at=None):
+    names = capped([short_symbol(s) for s in symbols], 2)
+    if cleaned_at:
+        return ("link failed on undefined Rust symbols after this target's dev profile was "
+                "cleaned (%s): %s; a stale cache a clean did not cure, or a toolchain fault"
+                % (cleaned_at, names))
+    return ("link failed on undefined Rust symbols (%s): a stale incremental cache, "
+            "which `cargo clean` failed to clear (see the log)" % names)
+
+
+def session_abandoned(crate_dir, working):
+    """Whether rustc's `s-*-working` session `working` has no live owner.
+
+    rustc holds an fcntl lock on the session's `.lock` file while it runs; a
+    lock that can be taken, or none at all, means its rustc is gone.
+    """
+    lock = os.path.join(crate_dir, working[: -len("-working")] + ".lock")
+    try:
+        fd = os.open(lock, os.O_RDWR)
+    except OSError:
+        return True
+    try:
+        fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)  # closing releases the probe's lock
+
+
+def working_crates(inc):
+    """[(crate directory name, [its `s-*-working` sessions])] under `inc`."""
+    found = []
+    try:
+        crates = sorted(os.listdir(inc))
+    except OSError:
+        return found
+    for crate in crates:
+        try:
+            sessions = sorted(s for s in os.listdir(os.path.join(inc, crate)) if s.endswith("-working"))
+        except OSError:
+            continue  # not a directory, or gone
+        if sessions:
+            found.append((crate, sessions))
+    return found
+
+
+def drop_abandoned_sessions(target_dir, out, wait=CARGO_LOCK_WAIT_SECS):
+    """Drop the incremental cache of every crate holding an unfinished rustc
+    session no rustc owns: a killed rustc's (whose keys may have poisoned the
+    finished session), or one that stopped on a compile error (harmless; it is
+    not told apart).
+
+    Runs under cargo's own build lock for each profile directory, so no cargo
+    is building there; a directory another cargo holds past `wait` seconds is
+    left alone, and said so. Returns the crate directories dropped.
+    """
+    dropped = []
+    try:
+        profiles = sorted(os.listdir(target_dir))
+    except OSError:
+        return dropped
+    for profile in profiles:
+        pdir = os.path.join(target_dir, profile)
+        inc = os.path.join(pdir, "incremental")
+        if not working_crates(inc):
+            continue
+        lf = open(os.path.join(pdir, ".cargo-lock"), "a")
+        try:
+            deadline = time.monotonic() + wait
+            while True:
+                try:
+                    fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        lf.close()
+                        lf = None
+                        out("note  %s is held by another cargo: its incremental cache was not "
+                            "checked for abandoned rustc sessions" % pdir)
+                        break
+                    time.sleep(0.2)
+            if lf is None:
+                continue
+            # Listed again under the lock: a rustc may have finished, or
+            # cleared its garbage, since.
+            for crate, sessions in working_crates(inc):
+                cdir = os.path.join(inc, crate)
+                if any(session_abandoned(cdir, s) for s in sessions):
+                    shutil.rmtree(cdir, ignore_errors=True)
+                    dropped.append(os.path.join(profile, "incremental", crate))
+        finally:
+            if lf is not None:
+                lf.close()  # releases cargo's lock
+    if dropped:
+        out("note  dropped the incremental cache of %d crate%s holding an unfinished rustc "
+            "session no rustc owns (a killed rustc's may have poisoned the last finished "
+            "session's ThinLTO keys): %s"
+            % (len(dropped), "" if len(dropped) == 1 else "s", capped(dropped, 5)))
+    return dropped
 
 
 # ---------------------------------------------------------------------------
@@ -852,6 +1078,90 @@ class RunContext:
         self.budget = args.budget if args.budget and args.budget > 0 else None
         self.history = durations_history(store)
         self.ran_any = False
+        self.target_dir = None  # set once cargo metadata has named it
+        self.packages = []
+
+    def stream_cargo(self, cmd, log_path):
+        """Run one cargo step on the rest of the budget.
+
+        A cut drops the incremental cache the killed rustc may have poisoned
+        (`drop_abandoned_sessions`). A `cargo test` whose link fails, before
+        any test binary runs, on undefined Rust symbols met a poison already
+        published: the workspace's dev profile is cleaned and the step run
+        again. That clean happens ONCE per tree and target directory, across
+        calls (`dev_clean` in the record): owed (the budget cut it), it runs
+        at the next call's first `cargo test` step, before that step's build;
+        done, a stale link after it is the step's RED, and `--force` does not
+        re-arm it. Only the run that is returned counts; the cleaned one's
+        lines are in the log.
+        """
+        heals = cmd[1] == "test"
+        if heals and self._clean_state() == "owed":
+            cleaned = self._clean(log_path)
+            if not cleaned.timed_out and cleaned.rc != 0:
+                cleaned.stale = "the owed clean of the dev profile failed (see the log)"
+            if cleaned.timed_out or cleaned.rc != 0:
+                return cleaned
+        res = self._stream_once(cmd, log_path)
+        stale = [] if not heals or res.timed_out or res.rc == 0 else stale_rust_symbols(res.lines)
+        if not stale:
+            return res
+        done = self._clean_record().get("at")
+        if self._clean_state() == "done":
+            res.stale = stale_summary(stale, cleaned_at=done)
+            return res
+        self.out("note  the link failed on %d undefined Rust symbol%s (%s): a stale "
+                 "incremental cache, not the code; cleaning the dev profile and running it again"
+                 % (len(stale), "" if len(stale) == 1 else "s",
+                    capped([short_symbol(s) for s in stale], 2)))
+        self._set_clean("owed")
+        cleaned = self._clean(log_path)
+        if cleaned.timed_out:
+            return cleaned
+        if cleaned.rc != 0:
+            res.stale = stale_summary(stale)
+            return res
+        again = self._stream_once(cmd, log_path)
+        still = [] if again.timed_out or again.rc == 0 else stale_rust_symbols(again.lines)
+        if still:
+            again.stale = stale_summary(still, cleaned_at=self._clean_record().get("at"))
+        return again
+
+    def _clean(self, log_path):
+        """`cargo clean --profile dev` for the workspace; marked done on success."""
+        cmd = ["cargo", "clean", "--profile", "dev"]
+        for p in self.packages:
+            cmd += ["-p", p]
+        res = self._stream_once(cmd, log_path)
+        if not res.timed_out and res.rc == 0:
+            self._set_clean("done")
+        return res
+
+    def _clean_key(self):
+        return os.path.realpath(self.target_dir or "")
+
+    def _clean_record(self):
+        rec = self.store.load(self.tree) or {}
+        return rec.get("dev_clean", {}).get(self._clean_key(), {})
+
+    def _clean_state(self):
+        return self._clean_record().get("state")
+
+    def _set_clean(self, state):
+        key = self._clean_key()
+
+        def mutate(rec):
+            rec.setdefault("dev_clean", {})[key] = {"state": state, "at": now_iso()}
+
+        self.store.update(self.tree, mutate)
+
+    def _stream_once(self, cmd, log_path):
+        res = self.runner.stream(cmd, self.repo.path, log_path, timeout=self.remaining(),
+                                 env=self.repo.env)
+        self.ran_any = True
+        if res.timed_out and self.target_dir:
+            drop_abandoned_sessions(self.target_dir, self.out)
+        return res
 
     def remaining(self):
         if self.budget is None:
@@ -1036,7 +1346,8 @@ def run_in(args, runner, repo, store, started, provenance):
     lock = lock_hash(repo.path)
     envfp, envdetail = build_env(repo.path, repo.env)
     ctx.tc, ctx.lock, ctx.envfp = tc, lock, envfp
-    target_dir, src_targets = cargo_metadata(runner, repo.path, repo.env)
+    target_dir, src_targets, packages = cargo_metadata(runner, repo.path, repo.env)
+    ctx.target_dir, ctx.packages = target_dir, packages
     names = sorted(src_targets)
     src_to_name = {v: k for k, v in src_targets.items()}
     logs = store.log_dir(ctx.tree)
@@ -1058,6 +1369,9 @@ def run_in(args, runner, repo, store, started, provenance):
     )
     if provenance:
         out("      materialised from %s" % provenance["materialised"])
+    # Before any cargo: a cut that ended an earlier call, or a cargo killed
+    # outside gate.py, may have left a poisoned cache (see drop_abandoned_sessions).
+    drop_abandoned_sessions(target_dir, out)
 
     steps = rec["steps"]
     failed = []
@@ -1081,8 +1395,7 @@ def run_in(args, runner, repo, store, started, provenance):
             incomplete = True
             break
         log_path = os.path.join(logs, "%s.log" % name.replace(":", "_").replace("+", "_"))
-        res = runner.stream(cmd, repo.path, log_path, timeout=ctx.remaining(), env=repo.env)
-        ctx.ran_any = True
+        res = ctx.stream_cargo(cmd, log_path)
         ctx.check_tree()
         if res.timed_out:
             out(step_line("CUT", name, res.duration, "time budget ran out; run again to resume"))
@@ -1092,6 +1405,7 @@ def run_in(args, runner, repo, store, started, provenance):
         names_failed = failing_tests(res.lines)
         summary = "ok" if status == "pass" else (
             "%d failed: %s" % (len(names_failed), capped(names_failed)) if names_failed
+            else res.stale if res.stale
             else "exit %d" % res.rc
         )
         ctx.record_steps({name: {
@@ -1137,10 +1451,12 @@ def run_in(args, runner, repo, store, started, provenance):
             for n in chunk:
                 cmd += ["--test", n]
             log_path = os.path.join(logs, "tests_%s.log" % chunk[0])
-            res = runner.stream(cmd, repo.path, log_path, timeout=ctx.remaining(), env=repo.env)
-            ctx.ran_any = True
+            res = ctx.stream_cargo(cmd, log_path)
             ctx.check_tree()
             results = parse_chunk(res.lines, res.rc, res.timed_out, src_to_name, chunk)
+            if res.stale:
+                results = {n: (st, secs, tests, reason if st != "fail" or tests else res.stale)
+                           for n, (st, secs, tests, reason) in results.items()}
             entries = {}
             for n, (status, secs, tests, reason) in results.items():
                 entries["test:" + n] = {
@@ -1293,6 +1609,7 @@ def ensure_base_binary(ctx, base, timeout):
     log_path = os.path.join(store.log_dir(ctx.tree), "base-build-%s.log" % base[:12])
     res = runner.stream(["cargo", "build", "--release", "--locked"], tree, log_path, timeout=timeout, env=env)
     if res.timed_out:
+        drop_abandoned_sessions(env["CARGO_TARGET_DIR"], ctx.out)
         return None, True
     if res.rc != 0:
         raise GateError("the base build failed (%s): see %s" % (base[:12], log_path))
@@ -1489,9 +1806,7 @@ def run_byte_identity(ctx, target_dir, head):
 
     # The tree's binary: `build` is a no-op when it is current, and makes it
     # current when target/ was last built from some other tree.
-    res = runner.stream(["cargo", "build", "--release", "--locked"], ctx.repo.path, log_path,
-                        timeout=ctx.remaining(), env=ctx.repo.env)
-    ctx.ran_any = True
+    res = ctx.stream_cargo(["cargo", "build", "--release", "--locked"], log_path)
     ctx.check_tree()
     if res.timed_out:
         out(step_line("CUT", "byte-identity", res.duration, "building the tree; run again"))

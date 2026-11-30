@@ -3,7 +3,9 @@ use bevy::pbr::NotShadowCaster;
 use bevy::prelude::*;
 use std::f32::consts::{FRAC_PI_2, TAU};
 
-use super::body_hold::{held_in, BodyHold, HoldDisjoint, COMBATANT_BODY_RADIUS};
+use super::body_hold::{
+    held_in, held_whole, BodyHold, HoldDisjoint, HoldView, RenderedBody, COMBATANT_BODY_RADIUS,
+};
 use super::dot_state::{has_dot_state, DotStateOn, DotStateVisual};
 use super::druid_heals::BODY_CENTRE_ABOVE_FLOOR;
 use super::school_impact::{IMPACT_HEAD_Y, IMPACT_PET_BODY_Y, IMPACT_PET_STATURE};
@@ -58,11 +60,13 @@ use crate::states::play_match::components::*;
 // DARKENS (alpha-blend), UA GLOWS (additive violet), CoA is a silhouette at a
 // moment (the skull); the two sustained pulses run at deliberately different
 // periods (3.00 s vs 1.20 s), and UA's crackle pop is sized to read OUTSIDE
-// Corruption's shroud silhouette. The UA glow and pop quads are additionally
-// held in front of the victim's rendered body (the shared body hold,
-// `body_hold.rs`; `place_ua_states`), so their bright centres sort in front
-// of the body and the stacked shroud instead of reading as a dim annulus,
-// from every camera pitch, at exactly their authored size on screen.
+// Corruption's shroud silhouette. Every rig stands on its victim's RENDERED
+// body and is held in front of it (the shared body hold, `body_hold.rs`; see
+// *Placement* below): the UA glow and pop quads one by one
+// (`place_ua_states`), so their bright centres sort in front of the body and
+// the stacked shroud instead of reading as a dim annulus, from every camera
+// pitch, at exactly their authored size on screen; the apply burst, the
+// shroud and the curse apparitions each as a whole.
 //
 // ## The AlphaMode::Blend exception (deliberate, justified)
 //
@@ -1365,47 +1369,35 @@ fn spawn_ua_rig(
 // Animate — one system per rig kind (follow, envelopes, emission)
 // ==============================================================================
 
-/// Drive the shared apply burst: follow the victim, ramp the shadow ring
-/// (scale/color/alpha along the client tracks), shift the whole burst's
-/// palette green→violet→near-black, emit the outward spark sphere over the
-/// ring window, and retire the rig at `APPLY_BURST_LIFE`.
+/// Drive the shared apply burst: ramp the shadow ring (scale/color/alpha
+/// along the client tracks), shift the whole burst's palette
+/// green→violet→near-black, emit the outward spark sphere over the ring
+/// window, and retire the rig at `APPLY_BURST_LIFE`. The rig stands on the
+/// victim's drawn chest in [`place_dot_apply_bursts`].
 pub fn animate_dot_apply_bursts(
     mut commands: Commands,
     time: Res<Time>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    mut bursts: Query<(
-        Entity,
-        &mut DotApplyBurst,
-        &WarlockDotRigAssets,
-        &mut Transform,
-        &Children,
-    )>,
-    targets: Query<
-        (&Transform, Option<&Pet>),
-        (With<Combatant>, Without<DotApplyBurst>, Without<DotSprite>),
-    >,
+    mut bursts: Query<(Entity, &mut DotApplyBurst, &WarlockDotRigAssets, &Children)>,
+    targets: Query<Has<Pet>, With<Combatant>>,
     mut rings: Query<
         (
             &DotSprite,
             &mut Transform,
             &MeshMaterial3d<StandardMaterial>,
         ),
-        (Without<DotApplyBurst>, Without<DotMote>),
+        Without<DotMote>,
     >,
 ) {
     let dt = time.delta_secs();
-    for (entity, mut burst, rig_assets, mut transform, children) in bursts.iter_mut() {
+    for (entity, mut burst, rig_assets, children) in bursts.iter_mut() {
         burst.age += dt;
         let age = burst.age;
         if age >= APPLY_BURST_LIFE {
             commands.entity(entity).despawn();
             continue;
         }
-        let mut stature = 1.0;
-        if let Ok((target, pet)) = targets.get(burst.target) {
-            transform.translation = dot_anchor(CHEST_Y, target.translation, pet.is_some());
-            stature = dot_stature(pet.is_some());
-        }
+        let stature = targets.get(burst.target).map_or(1.0, dot_stature);
 
         // The whole burst's palette rides the ring window, holding the final
         // near-black once the ring is spent.
@@ -1473,10 +1465,11 @@ pub fn animate_dot_apply_bursts(
     }
 }
 
-/// Drive Corruption's state: follow the victim, re-bloom the darkening
-/// shroud on the `PULSE_PERIOD` cycle, and emit the murk wisps and green
-/// fizz. The rig lives until `cleanup_warlock_dot_visuals` sees the aura
-/// gone — no self-expiry, no end flourish.
+/// Drive Corruption's state: re-bloom the darkening shroud on the
+/// `PULSE_PERIOD` cycle, and emit the murk wisps and green fizz. The rig
+/// lives until `cleanup_warlock_dot_visuals` sees the aura gone — no
+/// self-expiry, no end flourish — and stands on the victim's drawn body in
+/// [`place_corruption_shrouds`].
 pub fn animate_corruption_shrouds(
     mut commands: Commands,
     time: Res<Time>,
@@ -1485,28 +1478,16 @@ pub fn animate_corruption_shrouds(
         Entity,
         &mut CorruptionShroudRig,
         &WarlockDotRigAssets,
-        &mut Transform,
         &Children,
     )>,
-    targets: Query<
-        (&Transform, Option<&Pet>),
-        (
-            With<Combatant>,
-            Without<CorruptionShroudRig>,
-            Without<DotSprite>,
-        ),
-    >,
-    shells: Query<(&DotSprite, &MeshMaterial3d<StandardMaterial>), Without<CorruptionShroudRig>>,
+    targets: Query<Has<Pet>, With<Combatant>>,
+    shells: Query<(&DotSprite, &MeshMaterial3d<StandardMaterial>)>,
 ) {
     let dt = time.delta_secs();
-    for (entity, mut rig, rig_assets, mut transform, children) in rigs.iter_mut() {
+    for (entity, mut rig, rig_assets, children) in rigs.iter_mut() {
         rig.age += dt;
         let age = rig.age;
-        let mut stature = 1.0;
-        if let Ok((target, pet)) = targets.get(rig.target) {
-            transform.translation = dot_anchor(SHROUD_CENTER_Y, target.translation, pet.is_some());
-            stature = dot_stature(pet.is_some());
-        }
+        let stature = targets.get(rig.target).map_or(1.0, dot_stature);
 
         // The re-bloom throb: darkest at each cycle top, fading over 3 s.
         let alpha = shroud_alpha(age);
@@ -1596,11 +1577,12 @@ pub fn animate_corruption_shrouds(
     }
 }
 
-/// Drive every curse apply apparition off its [`CurseApparitionSpec`]: follow
-/// the victim's anchor, run the fade-in/flicker/fade-out envelope over every
-/// piece, spin the rigs that spin, emit the spark / fall / bloom streams the
-/// spec declares, and retire the whole apparition at `spec.life` — after
-/// which the curse shows NOTHING, on purpose (`CURSE_SUSTAIN_WHISPER`).
+/// Drive every curse apply apparition off its [`CurseApparitionSpec`]: run
+/// the fade-in/flicker/fade-out envelope over every piece, emit the spark /
+/// fall / bloom streams the spec declares, and retire the whole apparition at
+/// `spec.life` — after which the curse shows NOTHING, on purpose
+/// (`CURSE_SUSTAIN_WHISPER`). The rig is stood, turned and held on the
+/// victim's drawn body in [`place_curse_apparitions`].
 pub fn animate_curse_apparitions(
     mut commands: Commands,
     time: Res<Time>,
@@ -1609,28 +1591,20 @@ pub fn animate_curse_apparitions(
         Entity,
         &mut CurseApparitionRig,
         &WarlockDotRigAssets,
-        &mut Transform,
         &Children,
     )>,
-    targets: Query<
-        (&Transform, Option<&Pet>),
-        (
-            With<Combatant>,
-            Without<CurseApparitionRig>,
-            Without<DotSprite>,
-        ),
-    >,
+    targets: Query<Has<Pet>, With<Combatant>>,
     mut pieces: Query<
         (
             &DotSprite,
             &mut Transform,
             &MeshMaterial3d<StandardMaterial>,
         ),
-        (Without<CurseApparitionRig>, Without<DotMote>),
+        Without<DotMote>,
     >,
 ) {
     let dt = time.delta_secs();
-    for (entity, mut rig, rig_assets, mut transform, children) in rigs.iter_mut() {
+    for (entity, mut rig, rig_assets, children) in rigs.iter_mut() {
         let spec = curse_spec(rig.curse);
         rig.age += dt;
         let age = rig.age;
@@ -1638,11 +1612,7 @@ pub fn animate_curse_apparitions(
             commands.entity(entity).despawn();
             continue;
         }
-        let mut stature = 1.0;
-        if let Ok((target, pet)) = targets.get(rig.target) {
-            transform.translation = dot_anchor(spec.anchor_y, target.translation, pet.is_some());
-            stature = dot_stature(pet.is_some());
-        }
+        let stature = targets.get(rig.target).map_or(1.0, dot_stature);
         // The skull rig's local frame is scaled by the blessed master size;
         // the rune circle is authored at client scale.
         let s = match spec.shape {
@@ -2030,117 +2000,202 @@ pub fn age_warlock_dot_particles(
 }
 
 // ==============================================================================
-// Billboarding
+// Placement — on the victim's drawn body, held in front of it
 // ==============================================================================
+//
+// Every rig here stands on its victim's RENDERED body (`body_hold.rs`), in
+// `BodyPlacement` (PostUpdate): after the gaits, the Cyclone lift and the
+// camera have moved for the frame, so the rig is on the body the player sees
+// and faces the camera as it stands this frame. The apply burst, the
+// Corruption shroud and the curse apparitions are then each held WHOLE in
+// front of that body (`held_whole`): their motes and wisps are moved in the
+// rig's frame by `age_warlock_dot_particles`, so one homothety about the eye
+// draws every piece on its own view ray, at the ratio that brings the
+// deepest in front of the body, and the pieces keep their depth order among
+// themselves. A burst behind the chest, a skull over a head seen from below,
+// and the darkening shroud itself are drawn over the body rather than buried
+// in its sort. Unstable Affliction holds its glow and pop one by one
+// ([`place_ua_states`]); its bolts keep their kinked poses.
 
-/// Orient each curse apparition. A spec without a `spin_period` (the skulls)
-/// yaws to face the camera so its face (eye sockets at local +Z) reads from
-/// any bearing; a spec WITH one (Curse of Tongues' rune circle) turns on its
-/// own axis at that rate instead, transcribing the client's 2000 ms global
-/// sequence. Runs BEFORE [`billboard_warlock_dot_visuals`], whose child
-/// facing derives from the rig rotation this writes — a separate system
-/// because the billboard pass reads every rig transform and Bevy rejects a
-/// same-system mut/read overlap (B0001).
-pub fn orient_curse_apparitions(
-    camera: Query<&Transform, (With<Camera3d>, Without<CurseApparitionRig>)>,
-    mut apparitions: Query<
-        (&CurseApparitionRig, &mut Transform),
-        (With<CurseApparitionRig>, Without<Camera3d>),
-    >,
-) {
-    let cam = camera.iter().next();
-    for (apparition, mut rig) in apparitions.iter_mut() {
-        match curse_spec(apparition.curse).spin_period {
-            Some(period) => {
-                rig.rotation = Quat::from_rotation_y(apparition.age / period * TAU);
-            }
-            None => {
-                let Some(cam) = cam else { continue };
-                let to_cam = cam.translation - rig.translation;
-                rig.rotation = Quat::from_rotation_y(to_cam.x.atan2(to_cam.z));
-            }
-        }
+/// Whether a piece is a flat sprite turned to face the camera: every mote and
+/// wisp, the UA glow and crackle pop, and the skull's core glow. The shadow
+/// ring and the rune discs lie flat, the tablets keep their radial poses, the
+/// shroud shell and skull spheres are 3D, and the bolts keep their kinks.
+pub fn faces_camera(role: Option<DotSpriteRole>) -> bool {
+    match role {
+        None => true,
+        Some(role) => matches!(
+            role,
+            DotSpriteRole::UaGlow | DotSpriteRole::CracklePop | DotSpriteRole::SkullCore
+        ),
     }
 }
 
-/// Turn the flat pieces toward the camera: the UA glow, the crackle pop, the
-/// skull's core glow, every mote and wisp. The shadow ring stays flat in the
-/// ground plane, the shroud shell and skull spheres are 3D, and bolt
-/// segments keep their kinked world poses — none of those are billboarded.
-pub fn billboard_warlock_dot_visuals(
-    camera: Query<
-        &Transform,
-        (
-            With<Camera3d>,
-            Without<DotSprite>,
-            Without<DotMote>,
-            Without<DotWisp>,
-        ),
-    >,
-    rigs: Query<
-        (&Transform, &Children),
-        (
-            Or<(
-                With<DotApplyBurst>,
-                With<CorruptionShroudRig>,
-                With<CurseApparitionRig>,
-                With<UaStateRig>,
-            )>,
-            Without<Camera3d>,
-            Without<DotSprite>,
-            Without<DotMote>,
-            Without<DotWisp>,
-        ),
-    >,
-    mut sprites: Query<
-        (&DotSprite, &mut Transform),
-        (Without<Camera3d>, Without<DotMote>, Without<DotWisp>),
-    >,
-    mut motes: Query<
-        &mut Transform,
-        (
-            Or<(With<DotMote>, With<DotWisp>)>,
-            Without<Camera3d>,
-            Without<DotSprite>,
-        ),
-    >,
-) {
-    let Some(cam) = camera.iter().next() else {
-        return;
-    };
+/// The pieces of a Warlock DoT rig: its sprites, motes and wisps.
+pub type DotPiece = Or<(With<DotSprite>, With<DotMote>, With<DotWisp>)>;
 
-    for (rig, children) in rigs.iter() {
-        let facing = rig.rotation.inverse() * cam.rotation;
-        for child in children.iter() {
-            if let Ok((sprite, mut part)) = sprites.get_mut(child) {
-                match sprite.role {
-                    // Held in front of the body by `place_ua_states`.
-                    DotSpriteRole::UaGlow | DotSpriteRole::CracklePop => {
-                        part.rotation = facing;
-                    }
-                    DotSpriteRole::SkullCore => {
-                        // Billboards but keeps its authored skull-local
-                        // translation.
-                        part.rotation = facing;
-                    }
-                    // The ring lies flat; shells/spheres/bones are 3D; the
-                    // rune discs lie flat and the tablets keep their radial
-                    // poses; bolts keep their kinked poses.
-                    _ => {}
-                }
-            }
-            if let Ok(mut part) = motes.get_mut(child) {
-                part.rotation = facing;
+/// Stand one rig at `anchor` on its victim's drawn `body`, turned by
+/// `rotation`; face its flat pieces to the camera; and draw the whole rig
+/// held in front of the body ([`held_whole`]), at the scale that hold gives
+/// it. Each piece's local translation is where it truly is in the rig's
+/// frame, so the pieces are measured at `anchor + rotation * local`.
+fn place_dot_rig<F: bevy::ecs::query::QueryFilter>(
+    view: Option<HoldView>,
+    body: &RenderedBody,
+    anchor: Vec3,
+    rotation: Quat,
+    rig: &mut Transform,
+    children: Option<&Children>,
+    pieces: &mut Query<(Option<&DotSprite>, &mut Transform), F>,
+) {
+    let mut truly: Vec<Vec3> = Vec::new();
+    for child in children.into_iter().flat_map(|c| c.iter()) {
+        let Ok((sprite, mut part)) = pieces.get_mut(child) else {
+            continue;
+        };
+        if let Some(view) = view {
+            if faces_camera(sprite.map(|s| s.role)) {
+                part.rotation = rotation.inverse() * view.rotation;
             }
         }
+        truly.push(anchor + rotation * part.translation);
+    }
+    let (drawn, k) = held_whole(view, anchor, truly, body.capsule());
+    rig.translation = drawn;
+    rig.rotation = rotation;
+    rig.scale = Vec3::splat(k);
+}
+
+/// `BodyPlacement` (PostUpdate): stand each kit-117 apply burst at its
+/// victim's drawn chest, held whole in front of the drawn body.
+#[allow(clippy::type_complexity)]
+pub fn place_dot_apply_bursts(
+    hold: BodyHold,
+    mut bursts: Query<
+        (&DotApplyBurst, &mut Transform, Option<&Children>),
+        (
+            Without<DotSprite>,
+            Without<DotMote>,
+            Without<DotWisp>,
+            HoldDisjoint,
+        ),
+    >,
+    mut pieces: Query<
+        (Option<&DotSprite>, &mut Transform),
+        (DotPiece, Without<DotApplyBurst>, HoldDisjoint),
+    >,
+) {
+    let view = hold.view();
+    for (burst, mut transform, children) in bursts.iter_mut() {
+        let Some(body) = hold.body(burst.target) else {
+            continue;
+        };
+        let chest = dot_anchor(CHEST_Y, body.root, body.is_pet);
+        place_dot_rig(
+            view,
+            &body,
+            chest,
+            Quat::IDENTITY,
+            &mut transform,
+            children,
+            &mut pieces,
+        );
+    }
+}
+
+/// `BodyPlacement` (PostUpdate): stand each Corruption shroud on its victim's
+/// drawn head and torso, held whole in front of the drawn body — so the
+/// shroud darkens the body it wraps instead of sorting behind it.
+#[allow(clippy::type_complexity)]
+pub fn place_corruption_shrouds(
+    hold: BodyHold,
+    mut rigs: Query<
+        (&CorruptionShroudRig, &mut Transform, Option<&Children>),
+        (
+            Without<DotSprite>,
+            Without<DotMote>,
+            Without<DotWisp>,
+            HoldDisjoint,
+        ),
+    >,
+    mut pieces: Query<
+        (Option<&DotSprite>, &mut Transform),
+        (DotPiece, Without<CorruptionShroudRig>, HoldDisjoint),
+    >,
+) {
+    let view = hold.view();
+    for (rig, mut transform, children) in rigs.iter_mut() {
+        let Some(body) = hold.body(rig.target) else {
+            continue;
+        };
+        let centre = dot_anchor(SHROUD_CENTER_Y, body.root, body.is_pet);
+        place_dot_rig(
+            view,
+            &body,
+            centre,
+            Quat::IDENTITY,
+            &mut transform,
+            children,
+            &mut pieces,
+        );
+    }
+}
+
+/// `BodyPlacement` (PostUpdate): stand each curse apparition at its victim's
+/// drawn head (or chest), turn it — a spec without a `spin_period` (the
+/// skulls) yaws to face the camera so its face (eye sockets at local +Z)
+/// reads from any bearing; one WITH one (Curse of Tongues' rune circle) turns
+/// on its own axis at that rate, transcribing the client's 2000 ms global
+/// sequence — and hold it whole in front of the drawn body.
+#[allow(clippy::type_complexity)]
+pub fn place_curse_apparitions(
+    hold: BodyHold,
+    mut rigs: Query<
+        (&CurseApparitionRig, &mut Transform, Option<&Children>),
+        (
+            Without<DotSprite>,
+            Without<DotMote>,
+            Without<DotWisp>,
+            HoldDisjoint,
+        ),
+    >,
+    mut pieces: Query<
+        (Option<&DotSprite>, &mut Transform),
+        (DotPiece, Without<CurseApparitionRig>, HoldDisjoint),
+    >,
+) {
+    let view = hold.view();
+    for (apparition, mut transform, children) in rigs.iter_mut() {
+        let Some(body) = hold.body(apparition.target) else {
+            continue;
+        };
+        let spec = curse_spec(apparition.curse);
+        let anchor = dot_anchor(spec.anchor_y, body.root, body.is_pet);
+        let rotation = match (spec.spin_period, view) {
+            (Some(period), _) => Quat::from_rotation_y(apparition.age / period * TAU),
+            (None, Some(view)) => {
+                let to_cam = view.eye - anchor;
+                Quat::from_rotation_y(to_cam.x.atan2(to_cam.z))
+            }
+            (None, None) => transform.rotation,
+        };
+        place_dot_rig(
+            view,
+            &body,
+            anchor,
+            rotation,
+            &mut transform,
+            children,
+            &mut pieces,
+        );
     }
 }
 
 /// `BodyPlacement` (PostUpdate): stand each Unstable Affliction rig at its
 /// victim's rendered torso, and hold its glow and crackle pop in front of the
-/// rendered body (the shared body hold), each scaled by the hold's ratio so
-/// it keeps the size `animate_ua_states` gave it on screen. The bolts keep
-/// their kinked poses on the rig.
+/// rendered body (the shared body hold), each facing the camera and scaled by
+/// the hold's ratio so it keeps the size `animate_ua_states` gave it on
+/// screen. The bolts keep their kinked poses on the rig.
 #[allow(clippy::type_complexity)]
 pub fn place_ua_states(
     hold: BodyHold,
@@ -2166,6 +2221,9 @@ pub fn place_ua_states(
             ) {
                 part.translation = local;
                 part.scale *= k;
+                if let Some(view) = view {
+                    part.rotation = rig_transform.rotation.inverse() * view.rotation;
+                }
             }
         }
     }

@@ -32,9 +32,9 @@ use arenasim::states::play_match::components::{
 use arenasim::states::play_match::{
     age_siphon_life_particles, age_warlock_dot_particles, animate_corruption_shrouds,
     animate_curse_apparitions, animate_dot_apply_bursts, animate_siphon_life_glows,
-    animate_ua_states, billboard_warlock_dot_visuals, cleanup_play_match,
-    cleanup_siphon_life_glows, cleanup_warlock_dot_visuals, hide_dot_states_on_sheep,
-    orient_curse_apparitions, place_siphon_life_glows, spawn_warlock_dot_visuals,
+    animate_ua_states, cleanup_play_match, cleanup_siphon_life_glows, cleanup_warlock_dot_visuals,
+    hide_dot_states_on_sheep, place_corruption_shrouds, place_curse_apparitions,
+    place_dot_apply_bursts, place_siphon_life_glows, place_ua_states, spawn_warlock_dot_visuals,
     AbilityDefinitions, AbilityType, DotStateVisual, SiphonLifePart, SiphonLifeParticle,
     SiphonLifeRig, CORRUPTION_AURA,
 };
@@ -207,9 +207,12 @@ impl Harness {
                 animate_curse_apparitions,
                 animate_ua_states,
                 age_warlock_dot_particles,
-                orient_curse_apparitions,
-                billboard_warlock_dot_visuals,
                 cleanup_warlock_dot_visuals,
+                // `BodyPlacement` systems in the client (PostUpdate).
+                place_dot_apply_bursts,
+                place_corruption_shrouds,
+                place_curse_apparitions,
+                place_ua_states,
             )
                 .chain(),
         );

@@ -1823,6 +1823,29 @@ scripts/gate.py show [--step test:registration_audit]   # the record, or one ste
   budget (`--budget`) and exits 3 (INCOMPLETE); the next call skips every step
   already green under the same toolchain, `Cargo.lock` and build environment.
   `--force` re-runs.
+- **A cut leaves nothing the next build can mis-link.** rustc opens an
+  incremental session by hard-linking the last finished one, then rewrites its
+  `thin-lto-past-keys.bin` in place, so a rustc killed mid-session leaves that
+  finished session holding keys for objects it does not have. The next build
+  links codegen units of two builds: undefined Rust symbols, or, where every
+  symbol resolves, a binary that can carry another tree's code. rustc
+  publishes a session before it links, so the failure repeats on every build
+  after. After every cut, and before every run, gate.py drops the incremental
+  directory of every crate holding an unfinished session (`s-*-working`) that
+  no rustc owns, under cargo's build lock. That is what a killed rustc leaves,
+  and also what one that stopped on a compile error leaves; the two are not
+  told apart, and the second only costs its crate the cache. A `cargo test`
+  whose link fails before any test binary runs, on an undefined Rust symbol in
+  rustc's linker report (a v0 path with its `Cs…_` crate root, a promoted
+  `anon` constant, or a legacy `17h<hash>E` name, none of which source can
+  leave undefined), met a poison published earlier: gate.py runs `cargo clean
+  --profile dev` for the workspace and the step again, and says so. It cleans
+  once per tree and target directory, remembered in the record across calls: a
+  clean the budget cuts is owed, and runs at the next call's first `cargo
+  test` step, before that step builds; a stale link after the clean is the
+  step's RED, with the cause named, and `--force` does not re-arm the heal.
+  Your own cargo killed by a tool timeout can poison your worktree the same
+  way, and the next cargo you run publishes it.
 - **The build environment is part of the key**: `RUSTFLAGS`, `RUSTDOCFLAGS`,
   `CARGO_ENCODED_RUSTFLAGS`, `CARGO_ENCODED_RUSTDOCFLAGS`, `RUSTC`, `RUSTDOC`,
   `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`, `RUSTC_BOOTSTRAP` (exactly those;
