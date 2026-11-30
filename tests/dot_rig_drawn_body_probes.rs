@@ -48,7 +48,7 @@ use arenasim::states::play_match::{
 use arenasim::CharacterClass;
 use common::drawn_body::{
     body_nearest, depth, drawn_centre, drawn_point, gait, orbit, CLEARANCE, COMBATANT_Y, LOW_PITCH,
-    MATCH_PITCH, MATCH_ZOOM, NEAR_ZOOM, PET_BODY_Y, PET_SIM_Y,
+    MATCH_PITCH, MATCH_ZOOM, NEAR_ZOOM, PET_BODY_Y, PET_SIM_Y, PET_STATURE,
 };
 
 /// The client's spell-hand socket in the drawn body's frame (the main hand).
@@ -59,6 +59,8 @@ const SOCKET: Vec3 = Vec3::new(0.72, 0.05, 0.30);
 const CHEST: f32 = 1.45;
 const HEAD: f32 = 2.05;
 const MANA_CHEST: f32 = 1.55;
+/// The crown Immolate's embers are born at (the capsule's top, 2.25).
+const CROWN: f32 = 2.25;
 /// Immolate's fire never starts below this (the floor).
 const FLOOR: f32 = 0.02;
 /// How long a run plays: past the Cyclone lift at 0.5 s, inside every
@@ -479,6 +481,7 @@ fn every_dot_rig_rides_the_drawn_body_and_is_drawn_in_front_of_it() {
     let mut checked: BTreeMap<String, usize> = BTreeMap::new();
     let mut moved: BTreeSet<String> = BTreeSet::new();
     let mut lifted = 0;
+    let mut births: BTreeMap<String, usize> = BTreeMap::new();
     for frame in [8u64, 16, 33].map(Duration::from_millis) {
         let dt = frame.as_secs_f32();
         for pet in [false, true] {
@@ -495,6 +498,7 @@ fn every_dot_rig_rides_the_drawn_body_and_is_drawn_in_front_of_it() {
                 let camera = h.camera(moving_cameras(victim_start, 0)[c]);
                 h.afflict(victim);
                 h.channel(priest, victim);
+                let mut seen: BTreeSet<Entity> = BTreeSet::new();
                 for f in 0..((RUN_SECS / dt) as u32) {
                     let (v, p) = poses(victim_start, priest_start, pet, f, dt);
                     pose(&mut h, victim, vbody, &v);
@@ -570,6 +574,29 @@ fn every_dot_rig_rides_the_drawn_body_and_is_drawn_in_front_of_it() {
                                 }
                                 Faces::Own => {}
                             }
+                            if rig.family == "Immolate" && seen.insert(piece.entity) {
+                                // Born this frame, at this frame's drawn
+                                // feet (a lick, on a ring just outside the
+                                // body) or crown (an ember), and flown one
+                                // frame from there.
+                                let truly = eye + (piece.at.translation() - eye) / k;
+                                let s = if is_pet { PET_STATURE } else { 1.0 };
+                                let (from, rise, reach) = if piece.kind == "Lick" {
+                                    (a, (0.3 + 2.4 * dt) * dt * s, (0.55 * s, 0.75 * s))
+                                } else {
+                                    let crown = on(pose.root, pose.offset, CROWN, is_pet);
+                                    (crown, 1.81 * dt * s, (0.0, 0.14 * 2f32.sqrt() * s))
+                                };
+                                let up = truly.y - from.y;
+                                let out = (truly - from).with_y(0.0).length();
+                                assert!(
+                                    (-1e-4..=rise + 1e-4).contains(&up)
+                                        && (reach.0 - 1e-3..=reach.1 + 1e-3).contains(&out),
+                                    "{label}: a {} born {up} above and {out} out from {from}",
+                                    piece.kind
+                                );
+                                *births.entry(piece.kind.clone()).or_default() += 1;
+                            }
                             let key = format!("{}/{}", rig.family, piece.kind);
                             *checked.entry(key.clone()).or_default() += 1;
                             if k < 1.0 - 1e-5 {
@@ -638,6 +665,11 @@ fn every_dot_rig_rides_the_drawn_body_and_is_drawn_in_front_of_it() {
     );
     assert_eq!(moved, every, "every piece of every family was held");
     assert!(lifted > 0, "no frame lifted the body");
+    assert_eq!(
+        births.keys().cloned().collect::<BTreeSet<_>>(),
+        BTreeSet::from(["Ember".to_string(), "Lick".to_string()]),
+        "both of Immolate's streams were born on the drawn body"
+    );
 }
 
 /// Two victims carry every family at once, a combatant and a pet, each under
@@ -815,4 +847,75 @@ fn a_despawned_unit_takes_its_rigs_with_it() {
             assert_eq!(left.len(), 6, "the victim's own rigs play on: {left:?}");
         }
     }
+}
+
+/// Every piece the rigs emit — the apply burst's sparks and ring, the
+/// shroud's wisps and fizz, each curse's sparks, falling motes and blooms,
+/// Immolate's licks and embers — is drawn at a pet's stature on a pet: the
+/// same rig played on a combatant and on a pet, with no camera, emits the
+/// same pieces, each the combatant's size times 0.55.
+#[test]
+fn a_pet_wears_every_emitted_piece_at_its_stature() {
+    let sizes = |pet: bool| -> BTreeMap<Entity, (String, f32)> {
+        let mut h = Harness::at_frame(Duration::from_millis(16));
+        let at = if pet {
+            Vec3::new(1.0, PET_SIM_Y, -2.0)
+        } else {
+            Vec3::new(1.0, COMBATANT_Y, -2.0)
+        };
+        let (victim, _) = h.unit(CharacterClass::Warrior, 2, at, pet);
+        h.afflict(victim);
+        for _ in 0..40 {
+            h.tick();
+        }
+        let mut out = BTreeMap::new();
+        for rig in rigs(&mut h) {
+            for piece in rig.pieces {
+                let emitted = matches!(piece.faces, Faces::Camera | Faces::Upright)
+                    && piece.kind != "SkullCore"
+                    || piece.kind == "ShadowRing";
+                if emitted {
+                    let key = format!("{}/{}", rig.family, piece.kind);
+                    out.insert(piece.entity, (key, piece.at.scale().x));
+                }
+            }
+        }
+        out
+    };
+    let (combatant, pet) = (sizes(false), sizes(true));
+    assert_eq!(
+        combatant.keys().collect::<Vec<_>>(),
+        pet.keys().collect::<Vec<_>>(),
+        "the two rigs emit the same pieces"
+    );
+    let mut kinds = BTreeSet::new();
+    for (e, (kind, size)) in &combatant {
+        if *size < 1e-3 {
+            continue;
+        }
+        let pet_size = pet[e].1;
+        assert!(
+            (pet_size - PET_STATURE * size).abs() < 1e-4 * size.max(1.0),
+            "{kind}: {pet_size} on the pet, {size} on the combatant"
+        );
+        kinds.insert(kind.clone());
+    }
+    let want: BTreeSet<String> = [
+        "ApplyBurst/ShadowRing",
+        "ApplyBurst/ApplySpark",
+        "Shroud/Fizz",
+        "Shroud/CorruptionMurk",
+        "Agony/SkullSpark",
+        "Agony/SkullFall",
+        "Weakness/SkullSpark",
+        "Weakness/CurseBloom",
+        "Tongues/RuneMote",
+        "Tongues/RuneGlow",
+        "Immolate/Lick",
+        "Immolate/Ember",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    assert_eq!(kinds, want, "every emitted kind was compared");
 }

@@ -715,8 +715,8 @@ fn stacked_ua_crackle_pop_reads_outside_corruptions_shroud() {
 /// The UA glow and crackle pop are held in front of the victim's body by the
 /// shared body hold, from every camera the client allows: each stands on the
 /// torso's own view ray, nearer the camera than the body capsule's nearest
-/// point (radius 0.5, segment ±0.75 about the centre), and the glow covers
-/// its authored size on screen. Anchored at the torso centre, unheld, the
+/// point (radius 0.5, segment ±0.75 about the centre), faces the camera, and
+/// the glow covers its authored size on screen. Anchored at the torso centre, unheld, the
 /// quads sort behind the body and only the sprite's dim annulus reads (the
 /// round-2 "blue speckles" finding); the old fixed 0.75 yd lift buried them
 /// from a camera looking down (polar 0.1 here). World space, off the
@@ -770,6 +770,16 @@ fn ua_glow_and_pop_are_held_in_front_of_the_body_from_every_camera() {
                             .dot((torso - eye).normalize())
                             > 1.0 - 1e-6,
                         "{label}: off the torso's view ray"
+                    );
+                    // Square to the camera, unrolled against it.
+                    let cam = Transform::from_translation(eye)
+                        .looking_at(at, Vec3::Y)
+                        .rotation;
+                    let (_, r, _) = g.to_scale_rotation_translation();
+                    assert!(
+                        (r * Vec3::Z).dot(cam * Vec3::Z) > 1.0 - 1e-5
+                            && (r * Vec3::Y).dot(cam * Vec3::Y) > 1.0 - 1e-5,
+                        "{label}: does not face the camera"
                     );
                     if role == DotSpriteRole::UaGlow {
                         // The glow's authored diameter, breathing with the
