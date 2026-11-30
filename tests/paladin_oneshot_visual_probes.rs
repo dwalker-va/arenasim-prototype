@@ -1140,3 +1140,261 @@ fn every_oneshot_rides_the_drawn_body_and_is_drawn_in_front_of_it() {
     assert_eq!(moved.keys().cloned().collect::<BTreeSet<_>>(), every);
     assert!(births > 0);
 }
+
+/// Every live world-space particle of every one-shot, `(entity, the unit its
+/// hold names, if any, where it truly is)`: read off `ClientParticle` alone,
+/// so a particle held on nobody, or on the wrong unit, is still seen.
+fn every_particle(h: &mut Harness) -> Vec<(Entity, Option<Entity>, Vec3)> {
+    let world = h.app.world_mut();
+    let mut q = world.query::<(
+        Entity,
+        &ClientParticle,
+        Option<&BodyHeldParticle>,
+        &GlobalTransform,
+    )>();
+    q.iter(world)
+        .filter(|(_, p, _, _)| !p.owned && p.age < p.life)
+        .map(|(e, _, held, g)| {
+            (
+                e,
+                held.map(|b| b.body),
+                held.map_or(g.translation(), |b| b.at),
+            )
+        })
+        .collect()
+}
+
+/// Each one-shot that emits holds every particle it emits on the unit it plays
+/// on. Every Paladin landing is played on a unit that runs, bobs and is lifted,
+/// a combatant and a pet, with a teammate standing still for the landings that
+/// play at both ends; every live unowned client particle is held on the unit
+/// it was born at (the nearer of the two at its birth, which stand 9 yd and
+/// more apart), and every one-shot kind that emits held at least one, in front
+/// of its unit's body for the match camera.
+#[test]
+fn every_oneshot_particle_is_held_on_the_unit_it_was_emitted_on() {
+    // (landing, its target is the teammate, the kinds it plays on the unit,
+    // the kinds it plays on the teammate) — the one-shots that emit.
+    use PaladinOneShotKind as K;
+    let runs: [(AuraLandingKind, bool, &[K], &[K]); 7] = [
+        (
+            AuraLandingKind::DivineFavorBurst,
+            false,
+            &[K::DivineFavor],
+            &[],
+        ),
+        (
+            AuraLandingKind::AuraMasteryWard,
+            false,
+            &[K::AuraMastery],
+            &[],
+        ),
+        (
+            AuraLandingKind::SacrificeShell,
+            true,
+            &[K::SacrificePaladin],
+            &[K::SacrificeAlly],
+        ),
+        (
+            AuraLandingKind::InfusionHalo,
+            false,
+            &[K::InfusionOfLight],
+            &[],
+        ),
+        (AuraLandingKind::ArtOfWarRing, false, &[K::ArtOfWar], &[]),
+        (
+            AuraLandingKind::SacredShieldDisc,
+            true,
+            &[],
+            &[K::SacredShield],
+        ),
+        (
+            AuraLandingKind::RepentanceImpact,
+            false,
+            &[K::RepentanceImpact],
+            &[],
+        ),
+    ];
+    let mut emitted: BTreeMap<String, usize> = BTreeMap::new();
+    let mut held_in_front: BTreeSet<String> = BTreeSet::new();
+    for pet in [false, true] {
+        for (landing, onto_ally, on_unit, on_ally) in runs {
+            let mut h = Harness::new();
+            let (unit, body, start) = bearer(&mut h, pet);
+            let ally_at = Vec3::new(-8.0, COMBATANT_Y, 6.0);
+            let ally = h.unit(CharacterClass::Mage, ally_at);
+            let cam = cameras(start)[0];
+            h.app.world_mut().spawn((Camera3d::default(), cam));
+            let (target, caster) = if onto_ally {
+                (ally, unit)
+            } else {
+                (unit, unit)
+            };
+            h.land(target, landing, Some(caster));
+            let mut born: HashMap<Entity, Entity> = HashMap::new();
+            for f in 0..((2.2 / DT) as u32) {
+                let (root, offset) = gait(start, f, DT);
+                pose(&mut h, unit, body, root, offset, pet);
+                h.tick(1);
+                let centre = drawn_centre(root, offset, pet);
+                let rows = every_particle(&mut h);
+                for (e, held_on, truly) in rows {
+                    // Its emitter: the unit it was born nearer.
+                    let emitter = *born.entry(e).or_insert_with(|| {
+                        let (to_unit, to_ally) = (truly.distance(centre), truly.distance(ally_at));
+                        assert!(
+                            to_unit.min(to_ally) < 3.0,
+                            "{landing:?} pet {pet}: a particle born {to_unit} from the unit, {to_ally} from the teammate"
+                        );
+                        if to_unit < to_ally {
+                            unit
+                        } else {
+                            ally
+                        }
+                    });
+                    assert_eq!(
+                        held_on,
+                        Some(emitter),
+                        "{landing:?} pet {pet} frame {f}: a particle emitted on {emitter:?} is held on {held_on:?}"
+                    );
+                    let kinds = if emitter == unit { on_unit } else { on_ally };
+                    assert_eq!(kinds.len(), 1, "{landing:?}: an unexpected emitter");
+                    let kind = format!("{:?}", kinds[0]);
+                    *emitted.entry(kind.clone()).or_default() += 1;
+                    if emitter == unit {
+                        let drawn = h
+                            .app
+                            .world()
+                            .get::<GlobalTransform>(e)
+                            .unwrap()
+                            .translation();
+                        if drawn.distance(truly) > 1e-3 {
+                            held_in_front.insert(kind);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let every: BTreeSet<String> = [
+        K::DivineFavor,
+        K::AuraMastery,
+        K::SacrificeAlly,
+        K::SacrificePaladin,
+        K::InfusionOfLight,
+        K::ArtOfWar,
+        K::SacredShield,
+        K::RepentanceImpact,
+    ]
+    .iter()
+    .map(|k| format!("{k:?}"))
+    .collect();
+    assert_eq!(
+        emitted.keys().cloned().collect::<BTreeSet<_>>(),
+        every,
+        "every one-shot that emits"
+    );
+    let on_the_unit: BTreeSet<String> = every
+        .iter()
+        .filter(|k| !matches!(k.as_str(), "SacrificeAlly" | "SacredShield"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        held_in_front, on_the_unit,
+        "every one-shot on the moving unit was held in front"
+    );
+}
+
+/// A unit despawned mid-flight leaves its particles flying on: from the frame
+/// it is gone, every particle it had emitted is drawn exactly where it truly
+/// is, at its true size, frame after frame — against a twin with no camera,
+/// which holds nothing, and whose unit stays. None vanishes early, and before
+/// the despawn some were held in front of the body.
+#[test]
+fn a_despawned_units_particles_keep_their_true_path_and_size() {
+    for pet in [false, true] {
+        let mut held = Harness::new();
+        let mut twin = Harness::new();
+        let (uh, bh, start) = bearer(&mut held, pet);
+        let (ut, bt, _) = bearer(&mut twin, pet);
+        held.app
+            .world_mut()
+            .spawn((Camera3d::default(), cameras(start)[1]));
+        twin.app.world_mut().spawn_empty();
+        for kind in LANDINGS {
+            held.land(uh, kind, Some(uh));
+            twin.land(ut, kind, Some(ut));
+        }
+        let gone_at = (0.3 / DT) as u32;
+        let mut flying: Vec<Entity> = Vec::new();
+        let (mut held_before, mut checked_after) = (0, 0);
+        for f in 0..((1.2 / DT) as u32) {
+            if f == gone_at {
+                held.app.world_mut().entity_mut(uh).despawn();
+                flying = every_particle(&mut held)
+                    .into_iter()
+                    .map(|(e, ..)| e)
+                    .collect();
+                assert!(
+                    !flying.is_empty(),
+                    "pet {pet}: nothing in flight at the despawn"
+                );
+            }
+            if f < gone_at {
+                let (root, offset) = gait(start, f, DT);
+                pose(&mut held, uh, bh, root, offset, pet);
+                pose(&mut twin, ut, bt, root, offset, pet);
+            }
+            held.tick(1);
+            twin.tick(1);
+            if f < gone_at {
+                for (e, _, truly) in every_particle(&mut held) {
+                    let drawn = held
+                        .app
+                        .world()
+                        .get::<GlobalTransform>(e)
+                        .unwrap()
+                        .translation();
+                    held_before += usize::from(drawn.distance(truly) > 1e-3);
+                }
+                continue;
+            }
+            for e in &flying {
+                let alive = |h: &Harness| {
+                    h.app
+                        .world()
+                        .get::<ClientParticle>(*e)
+                        .is_some_and(|p| p.age < p.life)
+                };
+                assert_eq!(
+                    alive(&held),
+                    alive(&twin),
+                    "pet {pet} frame {f}: a particle's life ended apart from its twin's"
+                );
+                if !alive(&held) {
+                    continue;
+                }
+                let g = held.app.world().get::<GlobalTransform>(*e).unwrap();
+                let t = twin.app.world().get::<GlobalTransform>(*e).unwrap();
+                assert!(
+                    g.translation().distance(t.translation()) < 1e-4,
+                    "pet {pet} frame {f}: drawn at {}, truly at {}",
+                    g.translation(),
+                    t.translation()
+                );
+                assert!(
+                    (g.scale() - t.scale()).length() < 1e-5,
+                    "pet {pet} frame {f}: size {} against its true {}",
+                    g.scale(),
+                    t.scale()
+                );
+                checked_after += 1;
+            }
+        }
+        assert!(
+            held_before > 0,
+            "pet {pet}: nothing was held before the despawn"
+        );
+        assert!(checked_after > 0, "pet {pet}: nothing flew on after it");
+    }
+}
