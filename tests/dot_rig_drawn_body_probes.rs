@@ -287,13 +287,12 @@ fn rigs(h: &mut Harness) -> Vec<RigView> {
                         (format!("{:?}", s.kind), Faces::Upright)
                     } else if let Some(q) = world.get::<ManaFunnelStarQuad>(e) {
                         (format!("{:?}", q.quad), Faces::Camera)
-                    } else if let Some(p) = world.get::<ClientParticle>(e) {
+                    } else {
+                        let p = world.get::<ClientParticle>(e)?;
                         if p.age >= p.life {
                             return None;
                         }
                         ("particle".to_string(), Faces::Own)
-                    } else {
-                        return None;
                     };
                     Some(Piece {
                         entity: e,
