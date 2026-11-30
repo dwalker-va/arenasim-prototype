@@ -41,6 +41,7 @@ use arenasim::states::play_match::{
 use arenasim::CharacterClass;
 use common::drawn_body::{
     assert_held, cameras, drawn_centre, drawn_point, gait, COMBATANT_Y, PET_BODY_Y, PET_SIM_Y,
+    PET_STATURE,
 };
 
 const TICK: Duration = Duration::from_millis(16);
@@ -334,60 +335,74 @@ fn each_landing_plays_the_one_impact_at_its_own_look() {
         );
         assert_eq!(h.pieces(), 0);
         if kind == InnerFocusImpactKind::DivineFavor {
-            assert!(!every_particle(&mut h).is_empty(), "its particles live on");
+            // Every particle its 400 ms owes, the last frame's included: six
+            // flares, 60/s streaks and 280/s points for 0.4 s, 142 (to a
+            // float's carry), every one still alive (none lives under 0.8 s).
+            let n = every_particle(&mut h).len();
+            assert!((141..=142).contains(&n), "{n} particles, not 142");
         }
     }
 }
 
 /// The comets' plane turns with the DRAWN body: a body spun by a Cyclone
 /// (0.9 rad beyond its root's 0.7) and leaning 0.4 rad carries the comets in
-/// the upright plane of its total yaw, 0.3 yd along its facing. No camera, so
-/// nothing is held.
+/// the upright plane of its total yaw, 0.3 yd along its facing — on a pet
+/// (its body laid along its facing) at the pet's stature, from its drawn
+/// chest. No camera, so nothing is held.
 #[test]
 fn the_comets_turn_with_the_drawn_body() {
-    let mut h = Harness::new();
-    let at = Vec3::new(-2.0, COMBATANT_Y, 1.0);
-    let priest = h.unit(CharacterClass::Priest, at);
-    let root_yaw = 0.7;
-    h.app
-        .world_mut()
-        .get_mut::<Transform>(priest)
-        .unwrap()
-        .rotation = Quat::from_rotation_y(root_yaw);
-    let body = h.app.world().get::<Children>(priest).unwrap()[0];
-    h.app
-        .world_mut()
-        .get_mut::<Transform>(body)
-        .unwrap()
-        .rotation = Quat::from_rotation_y(0.9) * Quat::from_rotation_x(0.4);
-    h.land(priest, AuraLandingKind::InnerFocusFlash);
-    h.tick(10);
-    let age = 10.0 * DT;
-    let turn = Quat::from_rotation_y(root_yaw + 0.9);
-    let (right, forward) = (turn * Vec3::X, turn * Vec3::Z);
-    let chest = at + Vec3::Y * (CHEST - COMBATANT_Y);
-    let u = (age / 0.4).min(1.0);
-    let corners = [(1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)];
-    let mut q = h
-        .app
-        .world_mut()
-        .query::<(&InnerFocusImpactPiece, &GlobalTransform)>();
-    let heads: Vec<(u8, Vec3)> = q
-        .iter(h.app.world())
-        .filter_map(|(p, g)| match p.piece {
-            FlashPiece::CometHead { comet } => Some((comet, g.translation())),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(heads.len(), 4);
-    for (comet, drawn) in heads {
-        let (sx, sy): (f32, f32) = corners[comet as usize];
-        let lerp = |s: f32| 0.74 * s + (-0.37 * s - 0.74 * s) * u;
-        let want = chest + right * lerp(sx) + Vec3::Y * lerp(sy) + forward * 0.3;
-        assert!(
-            (drawn - want).length() < 1e-4,
-            "comet {comet}: {drawn} vs {want}"
-        );
+    for pet in [false, true] {
+        let mut h = Harness::new();
+        let (unit, body, at) = bearer(&mut h, pet);
+        let root_yaw = 0.7;
+        h.app
+            .world_mut()
+            .get_mut::<Transform>(unit)
+            .unwrap()
+            .rotation = Quat::from_rotation_y(root_yaw);
+        let lie = if pet {
+            Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)
+        } else {
+            Quat::from_rotation_x(0.4)
+        };
+        h.app
+            .world_mut()
+            .get_mut::<Transform>(body)
+            .unwrap()
+            .rotation = Quat::from_rotation_y(0.9) * lie;
+        h.land(unit, AuraLandingKind::InnerFocusFlash);
+        h.tick(10);
+        let age = 10.0 * DT;
+        let turn = Quat::from_rotation_y(root_yaw + 0.9);
+        let (right, forward) = (turn * Vec3::X, turn * Vec3::Z);
+        let chest = drawn_point(at, 0.0, CHEST, pet);
+        let stature = if pet { PET_STATURE } else { 1.0 };
+        let u = (age / 0.4).min(1.0);
+        let corners = [(1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)];
+        let mut q = h
+            .app
+            .world_mut()
+            .query::<(&InnerFocusImpactPiece, &GlobalTransform)>();
+        let heads: Vec<(u8, Vec3, f32)> = q
+            .iter(h.app.world())
+            .filter_map(|(p, g)| match p.piece {
+                FlashPiece::CometHead { comet } => Some((comet, g.translation(), g.scale().x)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(heads.len(), 4);
+        for (comet, drawn, width) in heads {
+            let (sx, sy): (f32, f32) = corners[comet as usize];
+            let lerp = |s: f32| 0.74 * s + (-0.37 * s - 0.74 * s) * u;
+            let off = right * lerp(sx) + Vec3::Y * lerp(sy) + forward * 0.3;
+            let want = chest + off * stature;
+            assert!(
+                (drawn - want).length() < 1e-4,
+                "pet {pet} comet {comet}: {drawn} vs {want}"
+            );
+            let full = 0.66 * (1.0 - 0.6 * u) * stature;
+            assert!((width - full).abs() < 1e-5, "pet {pet}: width {width}");
+        }
     }
 }
 
