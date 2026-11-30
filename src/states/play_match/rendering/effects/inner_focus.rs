@@ -2,6 +2,12 @@
 //! Priest's chest as it is cast, then a violet-cyan glow on both palms until a
 //! cast spends it (AS-352).
 //!
+//! The flash at the chest is `innerfocus_impact_chest.m2`, which Divine Favor
+//! draws too: both play it through its one implementation,
+//! `innerfocus_impact.rs` (AS-506), Inner Focus at this bench's look. This
+//! module holds the bench's constants block, the palms, and the posing and
+//! drawing helpers the two share.
+//!
 //! From the client data joined in
 //! `docs/design/2026-10-17-priest-talent-client-data.md` §1 (AS-335; Inner
 //! Focus 14751, SpellVisual 4372):
@@ -91,8 +97,9 @@
 //!    on the palm (the card and the client both shed per hand).
 //! 4. **The comets' plane turns with the Priest.** The bench has no facing:
 //!    its comets fly in its world x-y plane, 0.3 yd toward +z. Here that
-//!    plane is the Priest's own upright plane (its right and up), 0.3 yd
-//!    along its facing, as the client's chest attachment turns with the body.
+//!    plane is the Priest's drawn body's own upright plane (its right and
+//!    up), 0.3 yd along its facing, as the client's chest attachment turns
+//!    with the body: a Cyclone's spin turns it, a lean does not tilt it.
 //! 5. **The stars' white core is tinted** (the shared star sprite is white
 //!    throughout and takes the star's colour), as for Power Infusion.
 //! 6. **Particles ride the rig in height too.** The bench's `follow` moves
@@ -116,8 +123,8 @@ use bevy::prelude::*;
 
 use super::body_hold::{body_capsule, held_in, BodyCapsule, BodyHold, HoldDisjoint, HoldView};
 use super::cheat_death::{particle_sprite_image, GLOW_SOFT};
-use super::druid_heals::{body_point, keyed};
-use super::heal_cast::{flash_instant_hands, spell_hand_local, HealCastAssets};
+use super::druid_heals::keyed;
+use super::heal_cast::spell_hand_local;
 use super::paladin_oneshots::{bench_hash, oneshot_glow_texture};
 use super::spell_bolts::star_flash_texture;
 use crate::states::play_match::components::*;
@@ -131,49 +138,6 @@ pub const INNER_FOCUS_PALM_GLOW: bool = true; // 0.74 yd, 533 ms pulse
 pub const INNER_FOCUS_PALM_MOTES: bool = true;
 pub const INNER_FOCUS_SIZE_MUL: f32 = 1.00;
 pub const INNER_FOCUS_OPACITY_MUL: f32 = 1.00;
-
-// ── The flash: innerfocus_impact_chest.m2 ────────────────────────────────────
-
-/// The chest attachment, yards above the feet (the bench's `ANCH.chest`).
-pub const FOCUS_CHEST: f32 = 1.45;
-/// The comets' plane stands this far in front of the Priest (`vp[2] + 0.3`).
-pub const COMET_FORWARD: f32 = 0.3;
-/// Each comet starts at (±START, ±START) and ends at (∓END, ∓END) yd in the
-/// plane: `lerp(0.74 s, -0.37 s, u)`.
-pub const COMET_START: f32 = 0.74;
-pub const COMET_END: f32 = 0.37;
-/// The four corners a comet starts from, `(sx, sy)`, in the bench's order.
-pub const COMET_CORNERS: [(f32, f32); 4] = [(1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)];
-/// The flight, then the fade after it: drawn while under 900 ms.
-pub const COMET_FLIGHT_SECS: f32 = 0.4;
-pub const COMET_FADE_SECS: f32 = 0.5;
-/// A head's full width at the start (`0.33 × 2`), and the share it loses by
-/// the end of the flight (`1 − 0.6 u`).
-pub const COMET_HEAD_WIDTH: f32 = 0.66;
-pub const COMET_HEAD_SHRINK: f32 = 0.6;
-pub const COMET_HEAD_RGB: [u8; 3] = [44, 155, 225];
-/// The trail: five glows, glow `k` at `u − 0.06 k` of the flight, its alpha
-/// `1 − k / 6` of the head's.
-pub const COMET_TRAIL_DOTS: u8 = 5;
-pub const COMET_TRAIL_STEP: f32 = 0.06;
-pub const COMET_TRAIL_WIDTH: f32 = 0.17;
-pub const COMET_TRAIL_RGB: [u8; 3] = [0, 121, 198];
-
-/// The spark pop's rate, per second, keyed in seconds from the cast (the
-/// bench's `rate:[[0,0],[200,60],[400,60],[401,0]]`).
-pub const POP_RATE: [(f32, f32); 4] = [(0.0, 0.0), (0.2, 60.0), (0.4, 60.0), (0.401, 0.0)];
-/// Stars it bears: the floor of the track's integral, 18.03.
-pub const POP_STARS: u8 = 18;
-pub const POP_SPEED: f32 = 2.6;
-pub const POP_LIFE: f32 = 0.6;
-pub const POP_RGB: [(f32, [u8; 3]); 3] = [
-    (0.0, [88, 0, 248]),
-    (0.5, [255, 60, 60]),
-    (1.0, [98, 181, 239]),
-];
-pub const POP_ALPHA: [(f32, f32); 2] = [(0.0, 1.0), (1.0, 0.0)];
-/// The bench's `scale`: the star's RADIUS, yards.
-pub const POP_RADIUS: [(f32, f32); 3] = [(0.0, 0.02), (0.5, 0.12), (1.0, 0.03)];
 
 // ── The palms: magic_precast_hand.m2 ─────────────────────────────────────────
 
@@ -239,11 +203,6 @@ pub fn track_births(track: &[(f32, f32)]) -> Vec<f32> {
     births
 }
 
-/// The pop's star `i` (0-based): its birth, seconds after the cast.
-pub fn pop_birth(i: u8) -> Option<f32> {
-    track_births(&POP_RATE).get(i as usize).copied()
-}
-
 /// The particle in `slot` of a pool of `slots` filled at a steady `rate`
 /// whose particles live `life`, `age` seconds after the onset: its birth index
 /// `j` and its own age, or `None` while the slot is empty. Particle `j` is
@@ -287,7 +246,7 @@ pub fn focus_track_rgb(track: &[(f32, [u8; 3])], t: f32) -> [u8; 3] {
 }
 
 /// The bench's scatter for particle `j` of layer `layer`, draw `k`: 0..1.
-fn scatter(layer: u32, j: u32, k: u32) -> f32 {
+pub(super) fn scatter(layer: u32, j: u32, k: u32) -> f32 {
     bench_hash(
         j.wrapping_mul(5)
             .wrapping_add(layer)
@@ -299,7 +258,7 @@ fn scatter(layer: u32, j: u32, k: u32) -> f32 {
 
 /// The bench's `vRange` 3.14: a random point of the cube `[-1, 1]³`,
 /// normalised.
-fn sphere_dir(layer: u32, j: u32) -> Vec3 {
+pub(super) fn sphere_dir(layer: u32, j: u32) -> Vec3 {
     Vec3::new(
         scatter(layer, j, 1) * 2.0 - 1.0,
         scatter(layer, j, 2) * 2.0 - 1.0,
@@ -307,17 +266,6 @@ fn sphere_dir(layer: u32, j: u32) -> Vec3 {
     )
     .try_normalize()
     .unwrap_or(Vec3::Y)
-}
-
-/// One drawn piece of the flash.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, PartialOrd, Ord)]
-pub enum FlashPiece {
-    /// Comet `comet`'s head ([`COMET_CORNERS`] order).
-    CometHead { comet: u8 },
-    /// Glow `dot` (1..=5) of its trail.
-    CometTrail { comet: u8, dot: u8 },
-    /// The pop's star `star` (0..18).
-    Pop { star: u8 },
 }
 
 /// What a piece's sprite is.
@@ -329,134 +277,6 @@ pub enum FocusSprite {
     Glow,
     /// The bench's `bbGlow` panel.
     Panel,
-}
-
-impl FlashPiece {
-    pub fn sprite(self) -> FocusSprite {
-        match self {
-            FlashPiece::CometHead { .. } | FlashPiece::Pop { .. } => FocusSprite::Star,
-            FlashPiece::CometTrail { .. } => FocusSprite::Glow,
-        }
-    }
-
-    /// How the bench composites it: `customDraw`'s `sprite()` calls are
-    /// `source-over`, its emitter `lighter`.
-    pub fn alpha_mode(self) -> AlphaMode {
-        match self {
-            FlashPiece::CometHead { .. } | FlashPiece::CometTrail { .. } => AlphaMode::Blend,
-            FlashPiece::Pop { .. } => AlphaMode::Add,
-        }
-    }
-}
-
-/// The flash's pieces, by its layer toggles.
-pub fn flash_pieces() -> Vec<FlashPiece> {
-    let mut pieces = Vec::new();
-    if INNER_FOCUS_COMETS {
-        for comet in 0..COMET_CORNERS.len() as u8 {
-            pieces.push(FlashPiece::CometHead { comet });
-            for dot in 1..=COMET_TRAIL_DOTS {
-                pieces.push(FlashPiece::CometTrail { comet, dot });
-            }
-        }
-    }
-    if INNER_FOCUS_SPARK_POP {
-        pieces.extend((0..POP_STARS).map(|star| FlashPiece::Pop { star }));
-    }
-    pieces
-}
-
-/// The flash's whole life: until its last comet has faded and its last star
-/// has lived out its life.
-pub fn focus_flash_secs() -> f32 {
-    let last_star = pop_birth(POP_STARS - 1).unwrap_or(0.0) + POP_LIFE;
-    (COMET_FLIGHT_SECS + COMET_FADE_SECS).max(last_star)
-}
-
-/// How far through its flight a comet is `age` seconds in.
-pub fn comet_progress(age: f32) -> f32 {
-    (age / COMET_FLIGHT_SECS).clamp(0.0, 1.0)
-}
-
-/// The comets' weight `age` seconds in: full through the flight, fading out
-/// over the half second after, nothing from 900 ms on.
-pub fn comet_weight(age: f32) -> f32 {
-    if !(0.0..COMET_FLIGHT_SECS + COMET_FADE_SECS).contains(&age) {
-        0.0
-    } else if age < COMET_FLIGHT_SECS {
-        1.0
-    } else {
-        (1.0 - (age - COMET_FLIGHT_SECS) / COMET_FADE_SECS).max(0.0)
-    }
-}
-
-/// Where comet `comet` is `u` of the way through its flight, in its plane:
-/// `(across, up)` yards from the chest.
-pub fn comet_point(comet: u8, u: f32) -> Vec2 {
-    let (sx, sy) = COMET_CORNERS[comet as usize];
-    let lerp = |s: f32| COMET_START * s + (-COMET_END * s - COMET_START * s) * u;
-    Vec2::new(lerp(sx), lerp(sy))
-}
-
-/// A flash piece's pose `age` seconds after the cast, from the chest, for a
-/// Priest whose level facing is `forward` and whose right is `right`. `None`
-/// when it draws nothing. Pure: the probes and the placement read one
-/// definition.
-pub fn flash_piece_pose(
-    piece: FlashPiece,
-    age: f32,
-    right: Vec3,
-    forward: Vec3,
-) -> Option<FocusPose> {
-    let size_mul = INNER_FOCUS_SIZE_MUL;
-    let op = INNER_FOCUS_OPACITY_MUL;
-    let in_plane = |p: Vec2| right * p.x + Vec3::Y * p.y + forward * COMET_FORWARD;
-    match piece {
-        FlashPiece::CometHead { comet } => {
-            let a = comet_weight(age);
-            if a <= 0.0 {
-                return None;
-            }
-            let u = comet_progress(age);
-            Some(FocusPose {
-                at: in_plane(comet_point(comet, u)),
-                size: COMET_HEAD_WIDTH * (1.0 - u * COMET_HEAD_SHRINK) * size_mul,
-                rgb: COMET_HEAD_RGB,
-                alpha: a * op,
-                roll: 0.0,
-            })
-        }
-        FlashPiece::CometTrail { comet, dot } => {
-            let a = comet_weight(age);
-            if a <= 0.0 {
-                return None;
-            }
-            let u = (comet_progress(age) - dot as f32 * COMET_TRAIL_STEP).max(0.0);
-            Some(FocusPose {
-                at: in_plane(comet_point(comet, u)),
-                size: COMET_TRAIL_WIDTH * size_mul,
-                rgb: COMET_TRAIL_RGB,
-                alpha: a * op * (1.0 - dot as f32 / (COMET_TRAIL_DOTS + 1) as f32),
-                roll: 0.0,
-            })
-        }
-        FlashPiece::Pop { star } => {
-            let page = age - pop_birth(star)?;
-            if !(0.0..POP_LIFE).contains(&page) {
-                return None;
-            }
-            let t = page / POP_LIFE;
-            let j = star as u32;
-            Some(FocusPose {
-                at: sphere_dir(0, j) * POP_SPEED * page,
-                size: 2.0 * keyed(&POP_RADIUS, t) * size_mul,
-                rgb: focus_track_rgb(&POP_RGB, t),
-                alpha: keyed(&POP_ALPHA, t) * op,
-                // The canvas turns a sprite clockwise on screen.
-                roll: -scatter(0, j, 7) * TAU,
-            })
-        }
-    }
 }
 
 /// One drawn piece of a palm.
@@ -563,19 +383,6 @@ pub fn palm_yields<'a>(
 
 // ── Components ───────────────────────────────────────────────────────────────
 
-/// One Inner Focus flash at a Priest's chest, parent of its pieces.
-#[derive(Component, Debug)]
-pub struct InnerFocusFlash {
-    pub priest: Entity,
-    pub age: f32,
-}
-
-/// One piece of an [`InnerFocusFlash`].
-#[derive(Component, Debug)]
-pub struct InnerFocusFlashPiece {
-    pub piece: FlashPiece,
-}
-
 /// One Priest's palm state: a rig at its feet, parent of its two palms. Lives
 /// exactly as long as the Priest holds Inner Focus alive.
 #[derive(Component, Debug)]
@@ -616,7 +423,7 @@ pub struct InnerFocusAssets {
 }
 
 impl InnerFocusAssets {
-    fn build(meshes: &mut Assets<Mesh>, images: &mut Assets<Image>) -> Self {
+    pub(super) fn build(meshes: &mut Assets<Mesh>, images: &mut Assets<Image>) -> Self {
         Self {
             quad: meshes.add(Rectangle::new(1.0, 1.0)),
             star: images.add(star_flash_texture()),
@@ -625,7 +432,11 @@ impl InnerFocusAssets {
         }
     }
 
-    fn texture(&self, sprite: FocusSprite) -> Handle<Image> {
+    pub(super) fn quad(&self) -> Handle<Mesh> {
+        self.quad.clone()
+    }
+
+    pub(super) fn texture(&self, sprite: FocusSprite) -> Handle<Image> {
         match sprite {
             FocusSprite::Star => self.star.clone(),
             FocusSprite::Glow => self.glow.clone(),
@@ -636,7 +447,7 @@ impl InnerFocusAssets {
 
 /// An unlit material for one piece: the bench draws colour × sprite × alpha,
 /// added or blended, and nothing else.
-fn piece_material(
+pub(super) fn piece_material(
     materials: &mut Assets<StandardMaterial>,
     texture: Handle<Image>,
     alpha_mode: AlphaMode,
@@ -652,7 +463,7 @@ fn piece_material(
     })
 }
 
-fn hidden(sheep: bool) -> Visibility {
+pub(super) fn hidden(sheep: bool) -> Visibility {
     if sheep {
         Visibility::Hidden
     } else {
@@ -661,97 +472,6 @@ fn hidden(sheep: bool) -> Visibility {
 }
 
 // ── Systems ──────────────────────────────────────────────────────────────────
-
-/// Update (graphical-only): for every Inner Focus the sim landed, flash the
-/// Priest's arcane hands and raise the flash at its chest. Only this
-/// landing's markers are consumed; a Priest that is gone gets nothing.
-#[allow(clippy::too_many_arguments)]
-pub fn spawn_inner_focus_flashes(
-    mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    mut images: ResMut<Assets<Image>>,
-    mut assets: Local<Option<InnerFocusAssets>>,
-    mut hand_assets: Local<Option<HealCastAssets>>,
-    landings: Query<(Entity, &AuraLanding)>,
-    priests: Query<Has<PolymorphedVisual>, With<Combatant>>,
-    casters: Query<&Children>,
-    bodies: Query<(), With<VisualBody>>,
-) {
-    for (marker, landing) in landings.iter() {
-        if landing.kind != AuraLandingKind::InnerFocusFlash {
-            continue;
-        }
-        commands.entity(marker).despawn();
-        let Ok(sheep) = priests.get(landing.target) else {
-            continue;
-        };
-        flash_instant_hands(
-            &mut commands,
-            &mut meshes,
-            &mut materials,
-            &mut images,
-            &mut hand_assets,
-            &casters,
-            &bodies,
-            landing.target,
-            crate::states::play_match::abilities::AbilityType::InnerFocus,
-        );
-        let assets =
-            assets.get_or_insert_with(|| InnerFocusAssets::build(&mut meshes, &mut images));
-        let rig = commands
-            .spawn((
-                InnerFocusFlash {
-                    priest: landing.target,
-                    age: 0.0,
-                },
-                Transform::default(),
-                hidden(sheep),
-                PlayMatchEntity,
-            ))
-            .id();
-        for piece in flash_pieces() {
-            let material = piece_material(
-                &mut materials,
-                assets.texture(piece.sprite()),
-                piece.alpha_mode(),
-            );
-            let child = commands
-                .spawn((
-                    InnerFocusFlashPiece { piece },
-                    Mesh3d(assets.quad.clone()),
-                    MeshMaterial3d(material),
-                    Transform::from_scale(Vec3::splat(1e-3)),
-                    NotShadowCaster,
-                ))
-                .id();
-            commands.entity(rig).add_child(child);
-        }
-    }
-}
-
-/// Update (graphical-only): age each flash, hide it while its Priest is a
-/// sheep, and retire it after its life or at once when its Priest is gone.
-pub fn update_inner_focus_flashes(
-    mut commands: Commands,
-    time: Res<Time>,
-    mut rigs: Query<(Entity, &mut InnerFocusFlash, &mut Visibility)>,
-    priests: Query<Has<PolymorphedVisual>, With<Combatant>>,
-) {
-    let dt = time.delta_secs();
-    for (entity, mut flash, mut visibility) in rigs.iter_mut() {
-        let Ok(sheep) = priests.get(flash.priest) else {
-            commands.entity(entity).despawn();
-            continue;
-        };
-        flash.age += dt;
-        if flash.age >= focus_flash_secs() {
-            commands.entity(entity).despawn();
-            continue;
-        }
-        visibility.set_if_neq(hidden(sheep));
-    }
-}
 
 /// Update (graphical-only), after the cast hands' own update: raise a palm
 /// state on every living Priest holding Inner Focus, age each, hide it while
@@ -854,7 +574,8 @@ pub fn update_inner_focus_palms(
 /// Write a posed piece onto its entity: local to a parent at `parent` (an
 /// unrotated rig), held, turned to the camera, sized and coloured. A piece
 /// that draws nothing is shrunk to nothing and cleared.
-fn write_piece(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn write_piece(
     pose: Option<FocusPose>,
     anchor: Vec3,
     parent: Vec3,
@@ -893,15 +614,6 @@ fn write_piece(
     }
 }
 
-/// A combatant's level facing (its local +Z) and right (its local +X).
-fn level_axes(unit: &Transform) -> (Vec3, Vec3) {
-    let level = |v: Vec3| Vec3::new(v.x, 0.0, v.z).normalize_or_zero();
-    (
-        level(unit.rotation * Vec3::Z),
-        level(unit.rotation * Vec3::X),
-    )
-}
-
 /// Where a Priest's `side` palm stands in the world: the spell-hand socket on
 /// its rendered body (`body`, its `VisualBody`'s local transform).
 pub fn focus_palm_point(priest: &Transform, body: &Transform, side: f32) -> Vec3 {
@@ -909,29 +621,17 @@ pub fn focus_palm_point(priest: &Transform, body: &Transform, side: f32) -> Vec3
 }
 
 /// PostUpdate (graphical-only), after every writer of a body's transform and
-/// before propagation: stand each flash at its Priest's RENDERED chest and
-/// each palm on its rendered spell hand, and pose, hold, turn and colour every
-/// piece. The rigs are unrotated, so a piece's local pose is its world
-/// offset.
-#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+/// before propagation: stand each palm on its Priest's rendered spell hand,
+/// and pose, hold, turn and colour every piece. The rigs are unrotated, so a
+/// piece's local pose is its world offset. (The flash at the chest is placed
+/// by `place_innerfocus_impacts`.)
+#[allow(clippy::type_complexity)]
 pub fn place_inner_focus(
     hold: BodyHold,
-    mut flashes: Query<
-        (&InnerFocusFlash, &mut Transform, &Children),
-        (
-            Without<InnerFocusPalms>,
-            Without<InnerFocusPalm>,
-            Without<InnerFocusFlashPiece>,
-            Without<InnerFocusPalmPiece>,
-            HoldDisjoint,
-        ),
-    >,
     mut rigs: Query<
         (&InnerFocusPalms, &mut Transform, &Children),
         (
-            Without<InnerFocusFlash>,
             Without<InnerFocusPalm>,
-            Without<InnerFocusFlashPiece>,
             Without<InnerFocusPalmPiece>,
             HoldDisjoint,
         ),
@@ -939,23 +639,7 @@ pub fn place_inner_focus(
     mut palms: Query<
         (&InnerFocusPalm, &mut Transform, &Children),
         (
-            Without<InnerFocusFlash>,
             Without<InnerFocusPalms>,
-            Without<InnerFocusFlashPiece>,
-            Without<InnerFocusPalmPiece>,
-            HoldDisjoint,
-        ),
-    >,
-    mut flash_pieces: Query<
-        (
-            &InnerFocusFlashPiece,
-            &mut Transform,
-            &MeshMaterial3d<StandardMaterial>,
-        ),
-        (
-            Without<InnerFocusFlash>,
-            Without<InnerFocusPalms>,
-            Without<InnerFocusPalm>,
             Without<InnerFocusPalmPiece>,
             HoldDisjoint,
         ),
@@ -967,52 +651,21 @@ pub fn place_inner_focus(
             &MeshMaterial3d<StandardMaterial>,
         ),
         (
-            Without<InnerFocusFlash>,
             Without<InnerFocusPalms>,
             Without<InnerFocusPalm>,
-            Without<InnerFocusFlashPiece>,
             HoldDisjoint,
         ),
     >,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
     let view = hold.view();
-    // A unit's transform, its rendered root and its body's local transform.
-    let unit_of = |unit: Entity| {
-        let body = hold.body(unit)?;
-        Some((body.unit, body.root, body.local))
-    };
-    for (flash, mut rig_transform, children) in flashes.iter_mut() {
-        let Some((unit, root, _)) = unit_of(flash.priest) else {
-            continue;
-        };
-        let chest = body_point(FOCUS_CHEST, root, false);
-        rig_transform.translation = chest;
-        let capsule = body_capsule(root, false);
-        let (forward, right) = level_axes(&unit);
-        for child in children.iter() {
-            let Ok((piece, mut transform, material)) = flash_pieces.get_mut(child) else {
-                continue;
-            };
-            let pose = flash_piece_pose(piece.piece, flash.age, right, forward);
-            write_piece(
-                pose,
-                chest,
-                chest,
-                capsule,
-                view,
-                &mut transform,
-                &material.0,
-                &mut materials,
-            );
-        }
-    }
     for (rig, mut rig_transform, rig_children) in rigs.iter_mut() {
-        let Some((unit, root, local)) = unit_of(rig.priest) else {
+        let Some(body) = hold.body(rig.priest) else {
             continue;
         };
+        let (unit, local) = (body.unit, body.local);
         rig_transform.translation = unit.translation;
-        let capsule = body_capsule(root, false);
+        let capsule = body_capsule(body.root, false);
         for palm_entity in rig_children.iter() {
             let Ok((palm, mut palm_transform, palm_children)) = palms.get_mut(palm_entity) else {
                 continue;
@@ -1048,25 +701,6 @@ mod tests {
     fn the_constants_are_the_benchs() {
         assert_eq!(INNER_FOCUS_SIZE_MUL, 1.0);
         assert_eq!(INNER_FOCUS_OPACITY_MUL, 1.0);
-        assert_eq!(FOCUS_CHEST, 1.45);
-    }
-
-    /// The pop's track integrates to 18.03: 18 stars, six over the ramp (at
-    /// `sqrt(k / 150)`), twelve over the plateau, the last at 400 ms.
-    #[test]
-    fn the_pop_bears_eighteen_stars_on_the_benchs_track() {
-        let births = track_births(&POP_RATE);
-        assert_eq!(births.len(), POP_STARS as usize);
-        for (i, b) in births.iter().enumerate() {
-            let k = (i + 1) as f32;
-            let want = if k <= 6.0 {
-                (k / 150.0).sqrt()
-            } else {
-                0.2 + (k - 6.0) / 60.0
-            };
-            assert!((b - want).abs() < 1e-5, "star {i}: {b} vs {want}");
-        }
-        assert!((focus_flash_secs() - 1.0).abs() < 1e-5);
     }
 
     /// A palm's pool always outnumbers what it can hold alive.

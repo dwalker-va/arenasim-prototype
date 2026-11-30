@@ -1016,8 +1016,8 @@ impl Plugin for StatesPlugin {
                 // Power Infusion's and Pain Suppression's states and the
                 // swirl at the Priest's feet (`discipline_states.rs`).
                 play_match::place_discipline_states,
-                // Inner Focus's comets and palms and Blessed Recovery's amber
-                // burst (`inner_focus.rs`, `blessed_recovery.rs`).
+                // Inner Focus's palms and Blessed Recovery's amber burst
+                // (`inner_focus.rs`, `blessed_recovery.rs`).
                 play_match::place_inner_focus,
                 play_match::place_blessed_recovery_bursts,
                 // The held particle effects (a tuple of their own: Bevy's
@@ -1058,15 +1058,17 @@ impl Plugin for StatesPlugin {
                 .in_set(play_match::BodyPlacement),
         )
         // The world-space particles held in front of a body (`body_hold.rs`),
-        // the Paladin talent one-shots and Repentance's head swirl
-        // (`paladin_oneshots.rs`, `repentance.rs`), each drawn on its unit's
-        // rendered body and held in front of it.
+        // the Paladin talent one-shots, Repentance's head swirl and the
+        // innerfocus impact Inner Focus and Divine Favor draw
+        // (`paladin_oneshots.rs`, `repentance.rs`, `innerfocus_impact.rs`),
+        // each drawn on its unit's rendered body and held in front of it.
         .add_systems(
             PostUpdate,
             (
                 play_match::hold_body_particles,
                 play_match::place_paladin_oneshots,
                 play_match::place_repentance_swirls,
+                play_match::place_innerfocus_impacts,
             )
                 .in_set(play_match::BodyPlacement),
         )
@@ -1220,19 +1222,24 @@ impl Plugin for StatesPlugin {
                 .after(CombatSystemPhase::CombatResolution)
                 .run_if(in_combat_scene),
         )
-        // Inner Focus (AS-352): its landing flashes the Priest's arcane hands
-        // and raises the comets at its chest; its palm state is raised, aged,
-        // hidden on a sheep or while a cast hand holds the same hand, and
-        // taken down here, after the cast hands' own update so the yield
-        // reads this frame's rigs. Blessed Recovery's burst rides its proc's
-        // landing. Posed in PostUpdate (`place_inner_focus`,
-        // `place_blessed_recovery_bursts`).
+        // Inner Focus (AS-352) and Divine Favor: each landing flashes the
+        // arcane hands and raises `innerfocus_impact_chest.m2` at the chest
+        // (`innerfocus_impact.rs`, AS-506), whose world-space particles are
+        // emitted before the client particles age them; Inner Focus's palm
+        // state is raised, aged, hidden on a sheep or while a cast hand holds
+        // the same hand, and taken down here, after the cast hands' own
+        // update so the yield reads this frame's rigs. Blessed Recovery's
+        // burst rides its proc's landing. Posed in PostUpdate
+        // (`place_innerfocus_impacts`, `place_inner_focus`,
+        // `place_blessed_recovery_bursts`; the impact's particles by
+        // `hold_body_particles`).
         .add_systems(
             Update,
             (
                 (
-                    play_match::spawn_inner_focus_flashes,
-                    play_match::update_inner_focus_flashes,
+                    play_match::spawn_innerfocus_impacts,
+                    play_match::update_innerfocus_impacts
+                        .before(play_match::animate_client_particles),
                     play_match::update_inner_focus_palms,
                 )
                     .chain()
@@ -1334,6 +1341,7 @@ impl Plugin for StatesPlugin {
                 .before(play_match::animate_client_particles)
                 .before(play_match::spawn_demonology_landings)
                 .before(play_match::update_paladin_oneshots)
+                .before(play_match::update_innerfocus_impacts)
                 .after(CombatSystemPhase::CombatResolution)
                 .run_if(in_combat_scene),
         )

@@ -58,6 +58,8 @@ mod silence_breath;
 pub use silence_breath::*;
 mod inner_focus;
 pub use inner_focus::*;
+mod innerfocus_impact;
+pub use innerfocus_impact::*;
 mod blessed_recovery;
 pub use blessed_recovery::*;
 mod heal_cast;
