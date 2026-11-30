@@ -11,6 +11,11 @@
 //! the cut amount: the heal still lands through `apply_healing`, with the
 //! Felhunter's auras. The control lands no slow: nothing is devoured, and the
 //! Felhunter is not healed.
+//!
+//! The same lookup reads the teams the Unstable Affliction backlash compares:
+//! a bare Felhunter that devours an enemy's Unstable Affliction off its
+//! Warlock takes the backlash, and one that devours its own Warlock's does
+//! not.
 
 mod common;
 
@@ -209,4 +214,87 @@ fn with_nothing_to_devour_the_felhunter_is_not_healed() {
     assert_eq!(d.devours, 0, "no devour:\n{}", played.log);
     assert!(d.heals.is_empty(), "no heal:\n{}", played.log);
     assert_eq!(d.gained, 0.0);
+}
+
+// ---------------------------------------------------------------------------
+// The Unstable Affliction backlash, on a bare Felhunter
+// ---------------------------------------------------------------------------
+
+const FOE_FELHUNTER: Unit = Unit::pet_of(2, 0);
+
+/// A Warlock with Unstable Affliction on it, cast by `caster`, its bare
+/// Felhunter at its side; the enemy Warlock and its Felhunter held across
+/// the arena. Returns the log.
+fn devour_affliction(caster: Unit) -> Played {
+    let config = HeadlessMatchConfig {
+        team1: vec!["Warlock".into()],
+        team2: vec!["Warlock".into()],
+        random_seed: Some(521),
+        max_duration_secs: 2.0,
+        ..Default::default()
+    };
+    let stage = Stage::new()
+        .place(LOCK, -10.0, 0.0)
+        .place(FELHUNTER, -8.0, 2.0)
+        .place(FOE, 30.0, 0.0)
+        .place(FOE_FELHUNTER, 32.0, 2.0)
+        .aura(FOE, held(7.0))
+        .aura(FOE_FELHUNTER, held(7.0))
+        .land(LOCK, AbilityType::UnstableAffliction, caster);
+    play(config, stage)
+}
+
+const AFFLICTION_DEVOURED: &str = "[DEVOUR] Unstable Affliction removed from Team 1 Warlock #1";
+const FELHUNTER_BACKLASH: &str = "[BACKLASH] Team 1 Felhunter #1 takes ";
+
+/// An enemy's Unstable Affliction devoured by a bare Felhunter backlashes on
+/// the Felhunter: the backlash reads both teams, the bare dispeller's too.
+#[test]
+fn a_bare_felhunter_that_devours_an_enemys_affliction_takes_the_backlash() {
+    let played = devour_affliction(FOE);
+    // Bare until the backlash silences it.
+    let frames = felhunter_frames(&played);
+    let before_backlash: Vec<_> = frames
+        .iter()
+        .take_while(|c| !c.aura_types.contains(&AuraType::Silence))
+        .collect();
+    assert!(
+        !before_backlash.is_empty() && before_backlash.iter().all(|c| c.aura_types.is_empty()),
+        "the Felhunter wore no aura before the backlash"
+    );
+    let devoured = played
+        .log
+        .lines()
+        .filter(|l| l.contains(AFFLICTION_DEVOURED))
+        .count();
+    assert_eq!(devoured, 1, "one devour:\n{}", played.log);
+    assert!(
+        played.log.lines().any(|l| l.contains(FELHUNTER_BACKLASH)),
+        "the backlash hit the Felhunter:\n{}",
+        played.log
+    );
+}
+
+/// The pair: its own Warlock's Unstable Affliction, devoured, does not
+/// backlash.
+#[test]
+fn a_felhunter_that_devours_its_own_warlocks_affliction_takes_no_backlash() {
+    let played = devour_affliction(LOCK);
+    assert!(
+        felhunter_frames(&played)
+            .iter()
+            .all(|c| c.aura_types.is_empty()),
+        "the Felhunter wore no aura"
+    );
+    let devoured = played
+        .log
+        .lines()
+        .filter(|l| l.contains(AFFLICTION_DEVOURED))
+        .count();
+    assert_eq!(devoured, 1, "one devour:\n{}", played.log);
+    assert!(
+        !played.log.contains("[BACKLASH]"),
+        "no backlash:\n{}",
+        played.log
+    );
 }
