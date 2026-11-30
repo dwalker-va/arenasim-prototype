@@ -1097,6 +1097,20 @@ fn try_siphon_life(
     if let Some(pending) = AuraPending::from_ability(target_entity, entity, def) {
         commands.spawn(pending);
     }
+    // The Shadow hands on the Warlock (client kits 114/118, AS-512). It has
+    // no `CastingState`, so the marker is its only route to a caster gesture.
+    // Spawned on the committed-use branch in BOTH modes (headless never reads
+    // it; the match-exit `PlayMatchEntity` sweep reclaims it), per
+    // `cosmetic-marker-cross-mode-spawn-parity.md`.
+    commands.spawn((
+        InstantAbilityFired {
+            caster: entity,
+            target: Some(target_entity),
+            ability,
+            is_crit: false,
+        },
+        PlayMatchEntity,
+    ));
     if let Some(aura) = def.applies_aura.as_ref() {
         combat_log.log(
             CombatLogEventType::Buff,
@@ -1602,6 +1616,20 @@ fn try_corruption(
     if let Some(aura_pending) = AuraPending::from_ability(target_entity, entity, corruption_def) {
         commands.spawn(aura_pending);
     }
+    // The Shadow hands on the Warlock (client kits 114/118, AS-512). It has
+    // no `CastingState`, so the marker is its only route to a caster gesture.
+    // Spawned on the committed-use branch in BOTH modes (headless never reads
+    // it; the match-exit `PlayMatchEntity` sweep reclaims it), per
+    // `cosmetic-marker-cross-mode-spawn-parity.md`.
+    commands.spawn((
+        InstantAbilityFired {
+            caster: entity,
+            target: Some(target_entity),
+            ability: corruption,
+            is_crit: false,
+        },
+        PlayMatchEntity,
+    ));
 
     combat_log.log(
         CombatLogEventType::Buff,
@@ -1950,6 +1978,20 @@ fn try_death_coil(
             next_cast: abilities.spent_modifier(death_coil),
         },
         Transform::from_translation(my_pos + Vec3::new(0.0, 1.5, 0.0)),
+        PlayMatchEntity,
+    ));
+    // The Shadow hands on the Warlock (client kits 114/118, AS-512). It has
+    // no `CastingState`, so the marker is its only route to a caster gesture.
+    // Spawned on the committed-use branch in BOTH modes (headless never reads
+    // it; the match-exit `PlayMatchEntity` sweep reclaims it), per
+    // `cosmetic-marker-cross-mode-spawn-parity.md`.
+    commands.spawn((
+        InstantAbilityFired {
+            caster: entity,
+            target: Some(target_entity),
+            ability: death_coil,
+            is_crit: false,
+        },
         PlayMatchEntity,
     ));
 
@@ -2327,11 +2369,11 @@ fn try_cast_curse(
     target_entity: Entity,
     target_pos: Vec3,
     ctx: &CombatContext,
-    ability: AbilityType,
+    curse: AbilityType,
     ability_name: &str,
     builder: &mut DecisionEventBuilder<'_>,
 ) -> bool {
-    let ability_def = abilities.get_unchecked(&ability);
+    let ability_def = abilities.get_unchecked(&curse);
 
     // A curse whose effect diminishes (Curse of Exhaustion's slow) is held off
     // a target immune to it: it would land nothing, and the Warlock would
@@ -2342,13 +2384,13 @@ fn try_cast_curse(
     });
     if let Some(category) = diminishes {
         if ctx.is_dr_immune(target_entity, category) {
-            builder.reject(ability, RejectionReason::DRImmune { category });
+            builder.reject(curse, RejectionReason::DRImmune { category });
             return false;
         }
     }
 
     let cleared = match cast_gate(
-        ability,
+        curse,
         ability_def,
         combatant,
         my_pos,
@@ -2359,7 +2401,7 @@ fn try_cast_curse(
     ) {
         Ok(cleared) => cleared,
         Err(reason) => {
-            builder.reject(ability, reason);
+            builder.reject(curse, reason);
             return false;
         }
     };
@@ -2383,8 +2425,23 @@ fn try_cast_curse(
     if let Some(aura_pending) = AuraPending::from_ability(target_entity, entity, ability_def) {
         commands.spawn(aura_pending);
     }
+    // The Shadow hands on the Warlock (client kits 114/118; Weakness's
+    // 217/218, AS-512). A curse has no `CastingState`, so the marker is its
+    // only route to a caster gesture.
+    // Spawned on the committed-use branch in BOTH modes (headless never reads
+    // it; the match-exit `PlayMatchEntity` sweep reclaims it), per
+    // `cosmetic-marker-cross-mode-spawn-parity.md`.
+    commands.spawn((
+        InstantAbilityFired {
+            caster: entity,
+            target: Some(target_entity),
+            ability: curse,
+            is_crit: false,
+        },
+        PlayMatchEntity,
+    ));
 
-    let effect_description = curse_effect(ability, ability_def);
+    let effect_description = curse_effect(curse, ability_def);
 
     combat_log.log(
         CombatLogEventType::Buff,
